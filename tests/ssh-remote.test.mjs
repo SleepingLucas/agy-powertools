@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1540,3 +1540,1254 @@ for (const [failure, pattern] of [['crash', /exit 42/], ['auth', /免密认证�
     await Promise.all(replies);
   });
 }
+
+test('SSH remote worker serves external.workers status, detail, send, abort, delete, and clear with remote PID reconciliation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-ext-workers-'));
+  const appDataDir = join(dir, 'app');
+  const dataDir = join(appDataDir, 'plugin_data', 'agy-powertools');
+  const extRoot = join(dataDir, 'external-workers');
+  const liveDir = join(extRoot, 'live-status');
+  const sessionsDir = join(extRoot, 'sessions');
+  const fakePluginDir = join(dir, 'remote-plugin');
+  mkdirSync(liveDir, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(join(fakePluginDir, 'lib'), { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalPermission: 'full-access'
+  }));
+  writeFileSync(join(fakePluginDir, 'package.json'), JSON.stringify({ name: 'agy-powertools', version: '2.21.0-beta.8' }));
+  const sendLogPath = join(dir, 'remote-send-log.json');
+  writeFileSync(join(fakePluginDir, 'lib', 'external-agent.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    export function createExternalAgentService({ dataDir }) {
+      return {
+        async continueWorker(args) {
+          if (args.prompt === 'trigger-fast-error') {
+            return { ok: false, code: 'disabled', error: 'Remote subagents disabled' };
+          }
+          await new Promise(r => setTimeout(r, 220));
+          writeFileSync(${JSON.stringify(sendLogPath)}, JSON.stringify({
+            dataDir,
+            ...args,
+            envHttpProxy: process.env.http_proxy || '',
+            envHttpsProxy: process.env.https_proxy || '',
+            envNoProxy: process.env.no_proxy || '',
+            envPath: process.env.PATH || ''
+          }));
+          return { ok: true, sessionId: args.sessionId };
+        }
+      };
+    }
+  `);
+  const { saveWorkerRuntimeEnv } = await import('../lib/external-worker-store.mjs');
+  saveWorkerRuntimeEnv(dataDir, {
+    http_proxy: 'http://127.0.0.1:9999',
+    https_proxy: 'http://127.0.0.1:9999',
+    no_proxy: 'localhost,127.0.0.1',
+    PATH: '/opt/custom-toolchain/bin',
+    OPENAI_API_KEY: 'sk-must-not-persist'
+  });
+
+  const now = Date.now();
+  // Active worker hosted by a real alive PID (this test process)
+  const activeRecord = {
+    backend: 'codex',
+    sessionId: 'codex_live0001',
+    runId: 'run_live0001',
+    parentConversationId: 'conv-ssh-ext',
+    role: 'Codex Reviewer',
+    target: 'codex::gpt-6.3-astra',
+    providerName: 'OpenAI Codex',
+    model: 'gpt-6.3-astra',
+    cwd: '/srv/project',
+    permission: 'full-access',
+    status: 'running',
+    phase: 'running',
+    step: 2,
+    startedAt: now - 5000,
+    updatedAt: now - 1000,
+    pid: process.pid
+  };
+  writeFileSync(join(liveDir, 'codex_live0001.json'), JSON.stringify({ updatedAt: now - 1000, record: activeRecord }));
+  writeFileSync(join(sessionsDir, 'codex_live0001.json'), JSON.stringify({ ...activeRecord, turns: [] }));
+
+  // Dead-host worker that must be reconciled to stale on the remote host
+  const deadRecord = {
+    backend: 'codex',
+    sessionId: 'codex_dead0001',
+    runId: 'run_dead0001',
+    parentConversationId: 'conv-ssh-ext',
+    role: 'Stale Worker',
+    target: 'codex::gpt-6.3-astra',
+    model: 'gpt-6.3-astra',
+    cwd: '/srv/project',
+    permission: 'read-only',
+    status: 'running',
+    phase: 'running',
+    step: 1,
+    startedAt: now - 20000,
+    updatedAt: now - 15000,
+    pid: 99999999
+  };
+  writeFileSync(join(liveDir, 'codex_dead0001.json'), JSON.stringify({ updatedAt: now - 15000, record: deadRecord }));
+  writeFileSync(join(sessionsDir, 'codex_dead0001.json'), JSON.stringify({ ...deadRecord, turns: [] }));
+
+  // Active Direct-API worker for remote live steering
+  const apiLiveRecord = {
+    backend: 'api',
+    sessionId: 'api_live0001',
+    runId: 'run_api0001',
+    parentConversationId: 'conv-ssh-ext',
+    role: 'API Helper',
+    target: 'custom::gpt-5',
+    providerName: 'Custom API',
+    model: 'gpt-5',
+    cwd: '/srv/project',
+    permission: 'read-only',
+    status: 'running',
+    phase: 'running',
+    step: 1,
+    startedAt: now - 3000,
+    updatedAt: now - 500,
+    pid: process.pid
+  };
+  writeFileSync(join(liveDir, 'api_live0001.json'), JSON.stringify({ updatedAt: now - 500, record: apiLiveRecord }));
+  writeFileSync(join(sessionsDir, 'api_live0001.json'), JSON.stringify({ ...apiLiveRecord, turns: [] }));
+
+  // Completed worker with full timeline detail
+  const doneRecord = {
+    backend: 'codex',
+    sessionId: 'codex_done0001',
+    runId: 'run_done0001',
+    parentConversationId: 'conv-ssh-ext',
+    role: 'Codex Probe',
+    target: 'codex::gpt-6.3-astra',
+    providerName: 'OpenAI Codex',
+    model: 'gpt-6.3-astra',
+    serviceTier: 'priority',
+    cwd: '/srv/project',
+    permission: 'full-access',
+    status: 'completed',
+    phase: 'completed',
+    step: 3,
+    startedAt: now - 30000,
+    updatedAt: now - 25000,
+    finishedAt: now - 25000,
+    durationMs: 5000,
+    usage: { inputTokens: 1200, outputTokens: 300, cachedInputTokens: 400, totalTokens: 1500 },
+    speedTps: 42.6,
+    touchedFiles: [{ path: 'src/app.js', added: 5, removed: 2 }],
+    turns: [{
+      index: 0,
+      status: 'completed',
+      prompt: 'Audit src/app.js',
+      answer: 'Looks clean.',
+      steps: [{ type: 'thinking', text: 'Checking exports' }]
+    }]
+  };
+  writeFileSync(join(liveDir, 'codex_done0001.json'), JSON.stringify({ updatedAt: now - 25000, record: doneRecord }));
+  writeFileSync(join(sessionsDir, 'codex_done0001.json'), JSON.stringify(doneRecord));
+
+  const harnessScript = `
+    process.stdin.setEncoding("utf8");
+    let buf = "";
+    const onBoot = chunk => {
+      buf += chunk;
+      const idx = buf.indexOf("\\n");
+      if (idx < 0) return;
+      process.stdin.removeListener("data", onBoot);
+      process.stdin.pause();
+      const line = buf.slice(0, idx);
+      const m = line.match(/exec "\\$NODE" --no-warnings -e '([^']+)'/);
+      if (!m) { console.error("bad bootstrap:", line); process.exit(2); }
+      new Function("require", m[1])(require);
+    };
+    process.stdin.on("data", onBoot);
+    process.stdin.resume();
+  `;
+  const bridge = createRemoteTelemetryBridge({
+    userDataDir: dir,
+    connectTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+    backoffMs: 60000,
+    spawnProcess: (_command, _args, opts) => {
+      const cleanEnv = { ...opts.env };
+      for (const k of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+        delete cleanEnv[k];
+      }
+      return spawn(process.execPath, ['--no-warnings', '-e', harnessScript], {
+        env: { ...cleanEnv, ANTIGRAVITY_APP_DATA_DIR: appDataDir, AGY_POWERTOOLS_DATA_DIR: dataDir, AGY_POWERTOOLS_PLUGIN_DIR: fakePluginDir },
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    }
+  });
+
+  try {
+    const status = await bridge.externalWorkersStatus('toolbox', {
+      conversationId: 'conv-ssh-ext',
+      includeUnscoped: true
+    });
+    assert.equal(status.ok, true);
+    assert.equal(status.configuredPermission, 'full-access');
+    assert.deepEqual(status.active.map(w => w.sessionId).sort(), ['api_live0001', 'codex_live0001']);
+    assert.equal(status.recent.some(w => w.sessionId === 'codex_done0001' && w.status === 'completed'), true);
+    assert.equal(status.recent.some(w => w.sessionId === 'codex_dead0001' && w.status === 'stale'), true);
+
+    const steerRes = await bridge.externalWorkersSteer('toolbox', {
+      sessionId: 'api_live0001',
+      message: 'focus on security boundary'
+    });
+    assert.equal(steerRes.ok, true);
+    assert.equal(steerRes.queued, true);
+    assert.equal(steerRes.sessionId, 'api_live0001');
+    assert.equal(steerRes.pendingSteeringCount, 1);
+
+    const steerCodex = await bridge.externalWorkersSteer('toolbox', {
+      sessionId: 'codex_live0001',
+      message: 'codex steer rejected'
+    });
+    assert.equal(steerCodex.ok, false);
+    assert.equal(steerCodex.code, 'steer-direct-api-only');
+
+    const fastErr = await bridge.externalWorkersSend('toolbox', {
+      sessionId: 'codex_done0001',
+      prompt: 'trigger-fast-error'
+    });
+    assert.equal(fastErr.ok, false);
+    assert.equal(fastErr.code, 'disabled');
+
+    const sendRes = await bridge.externalWorkersSend('toolbox', {
+      sessionId: 'codex_done0001',
+      prompt: 'continue audit',
+      permission: 'full-access'
+    });
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.started, true);
+    assert.equal(sendRes.sessionId, 'codex_done0001');
+    const waitSendEnd = Date.now() + 3000;
+    while (!existsSync(sendLogPath) && Date.now() < waitSendEnd) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(existsSync(sendLogPath), true);
+    const loggedSend = JSON.parse(readFileSync(sendLogPath, 'utf8'));
+    assert.equal(loggedSend.sessionId, 'codex_done0001');
+    assert.equal(loggedSend.prompt, 'continue audit');
+    assert.equal(loggedSend.permission, 'full-access');
+    assert.equal(loggedSend.dataDir, dataDir);
+    assert.equal(loggedSend.envHttpProxy, 'http://127.0.0.1:9999');
+    assert.equal(loggedSend.envHttpsProxy, 'http://127.0.0.1:9999');
+    assert.equal(loggedSend.envNoProxy, 'localhost,127.0.0.1');
+    assert.equal(loggedSend.envPath.includes('/opt/custom-toolchain/bin'), true);
+
+    const detail = await bridge.externalWorkersDetail('toolbox', { sessionId: 'codex_done0001' });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.session.sessionId, 'codex_done0001');
+    assert.equal(detail.session.backend, 'codex');
+    assert.equal(detail.session.serviceTier, 'priority');
+    assert.equal(detail.session.speedTps, 42.6);
+    assert.equal(detail.session.totalAdded, 5);
+    assert.equal(detail.session.totalRemoved, 2);
+    assert.equal(detail.session.turns.length, 1);
+
+    const abortRes = await bridge.externalWorkersAbort('toolbox', { sessionId: 'codex_live0001' });
+    assert.equal(abortRes.ok, true);
+    assert.equal(abortRes.signaled, true);
+    assert.equal(existsSync(join(extRoot, 'abort', 'codex_live0001.abort')), true);
+
+    const activeDel = await bridge.externalWorkersDelete('toolbox', { sessionId: 'codex_live0001' });
+    assert.equal(activeDel.ok, false);
+    assert.equal(activeDel.code, 'session-active');
+
+    const doneDel = await bridge.externalWorkersDelete('toolbox', { sessionId: 'codex_done0001' });
+    assert.equal(doneDel.ok, true);
+    assert.equal(doneDel.deleted, true);
+    assert.equal(existsSync(join(sessionsDir, 'codex_done0001.json')), false);
+
+    const clearRes = await bridge.externalWorkersClear('toolbox', { conversationId: 'conv-ssh-ext' });
+    assert.equal(clearRes.ok, true);
+    assert.equal(clearRes.clearedCount, 1);
+    assert.deepEqual(clearRes.active.map(w => w.sessionId).sort(), ['api_live0001', 'codex_live0001']);
+  } finally {
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('startNativeIntegration routes SSH external.workers RPCs including send to remoteTelemetry without local fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-native-ssh-ext-'));
+  const portFile = join(dir, 'port');
+  writeFileSync(portFile, '12345\n');
+
+  const originalFetch = globalThis.fetch;
+  const targets = [
+    { id: 'local-1', type: 'page', title: 'Local - Antigravity', url: 'https://127.0.0.1:5001/c/c-local', webSocketDebuggerUrl: 'ws://127.0.0.1:12345/devtools/page/local' },
+    { id: 'ssh-1', type: 'page', title: 'Proj - Antigravity (SSH: homelab)', url: 'https://127.0.0.1:5002/c/c-remote', webSocketDebuggerUrl: 'ws://127.0.0.1:12345/devtools/page/ssh' },
+    { id: 'ssh-pending', type: 'page', title: 'Antigravity', url: 'https://127.0.0.1:5003/c/c-pending', webSocketDebuggerUrl: 'ws://127.0.0.1:12345/devtools/page/ssh-pending' }
+  ];
+  globalThis.fetch = async () => ({ json: async () => targets });
+
+  const localCalls = [];
+  const remoteCalls = [];
+  const clientsByEndpoint = new Map();
+
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      portFile,
+      dataDir: join(dir, 'plugin-data'),
+      home: dir,
+      onStatus: () => {},
+      externalAgent: {
+        getWorkerStatus(opts) {
+          localCalls.push({ method: 'status', opts });
+          return { ok: true, updatedAt: 1, active: [{ sessionId: 'codex_local01', status: 'running' }], recent: [], totalActiveCount: 1, totalRecentCount: 0 };
+        },
+        getSessionDetail(opts) {
+          localCalls.push({ method: 'detail', opts });
+          return { ok: true, session: { sessionId: opts.sessionId, backend: 'codex', cwd: 'C:\\local' } };
+        },
+        continueWorker(opts) {
+          localCalls.push({ method: 'continue', opts });
+          return { ok: true };
+        },
+        abortWorker(opts) {
+          localCalls.push({ method: 'abort', opts });
+          return { ok: true, signaled: true };
+        },
+        clearRecentWorkers(opts) {
+          localCalls.push({ method: 'clear', opts });
+          return { ok: true, clearedCount: 1, deletedFiles: 1, active: [], recent: [] };
+        },
+        deleteSession(opts) {
+          localCalls.push({ method: 'delete', opts });
+          return { ok: true, deleted: true };
+        },
+        steerWorker(opts) {
+          localCalls.push({ method: 'steer', opts });
+          return { ok: true, queued: true };
+        }
+      },
+      remoteTelemetry: {
+        async externalWorkersStatus(host, params) {
+          remoteCalls.push({ method: 'status', host, params });
+          return { ok: true, updatedAt: 2, active: [{ sessionId: 'codex_remote01', status: 'running' }], recent: [], totalActiveCount: 1, totalRecentCount: 0 };
+        },
+        async externalWorkersDetail(host, params) {
+          remoteCalls.push({ method: 'detail', host, params });
+          return { ok: true, session: { sessionId: params.sessionId, backend: 'codex', cwd: '/srv/remote' } };
+        },
+        async externalWorkersSend(host, params) {
+          remoteCalls.push({ method: 'send', host, params });
+          return { ok: true, started: true, sessionId: params.sessionId };
+        },
+        async externalWorkersAbort(host, params) {
+          remoteCalls.push({ method: 'abort', host, params });
+          return { ok: true, sessionId: params.sessionId, signaled: true };
+        },
+        async externalWorkersClear(host, params) {
+          remoteCalls.push({ method: 'clear', host, params });
+          return { ok: true, clearedCount: 2, deletedFiles: 2, active: [], recent: [] };
+        },
+        async externalWorkersDelete(host, params) {
+          remoteCalls.push({ method: 'delete', host, params });
+          return { ok: true, sessionId: params.sessionId, deleted: true };
+        },
+        async externalWorkersSteer(host, params) {
+          remoteCalls.push({ method: 'steer', host, params });
+          return { ok: true, sessionId: params.sessionId, queued: true, messageId: 'msg_r1', resolvedQuestionId: params.replyTo || '', pendingSteeringCount: 1, message: params.message };
+        },
+        async close() {}
+      },
+      discover: async () => ['sampleNativeName'],
+      connect: async endpoint => {
+        const isSsh = endpoint.endsWith('/ssh');
+        const isSshPending = endpoint.endsWith('/ssh-pending');
+        const listeners = new Set();
+        const replies = [];
+        const client = {
+          endpoint,
+          listeners,
+          replies,
+          onEvent(fn) { listeners.add(fn); },
+          emit(event) { return Promise.all([...listeners].map(fn => fn(event))); },
+          socket: { addEventListener() {}, close() {} },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+            if (method === 'Runtime.evaluate') {
+              const expr = String(params.expression || '');
+              if (expr.includes('navigator.userAgent')) {
+                return {
+                  result: {
+                    value: {
+                      ua: 'Mozilla/5.0 Antigravity/2.40.0',
+                      isHub: true,
+                      sshKind: (isSsh || isSshPending) ? 'ssh' : '',
+                      sshHost: isSsh ? 'homelab' : '',
+                      title: isSsh ? 'Proj - Antigravity (SSH: homelab)' : 'Local - Antigravity'
+                    }
+                  }
+                };
+              }
+              if (expr.includes('globalThis.__agyPowertoolsReceive')) {
+                const match = expr.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+                if (match) replies.push({ id: Number(match[1]), payload: JSON.parse(match[2]) });
+                return { result: { value: true } };
+              }
+              return { result: { value: false } };
+            }
+            return {};
+          },
+          close() {}
+        };
+        clientsByEndpoint.set(endpoint, client);
+        return client;
+      }
+    });
+
+    await stop.ready;
+    assert.equal(clientsByEndpoint.size, 3);
+
+    const localClient = clientsByEndpoint.get('ws://127.0.0.1:12345/devtools/page/local');
+    const sshClient = clientsByEndpoint.get('ws://127.0.0.1:12345/devtools/page/ssh');
+    const pendingClient = clientsByEndpoint.get('ws://127.0.0.1:12345/devtools/page/ssh-pending');
+    for (const [c, orig] of [
+      [localClient, 'https://127.0.0.1:5001'],
+      [sshClient, 'https://127.0.0.1:5002'],
+      [pendingClient, 'https://127.0.0.1:5003']
+    ]) {
+      await c.emit({ method: 'Runtime.executionContextCreated', params: { context: { id: 10, origin: orig, auxData: { isDefault: true, frameId: 'main-frame' } } } });
+    }
+
+    const sendRpc = async (client, id, method, extra = {}) => {
+      await client.emit({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agyPowertoolsHost',
+          executionContextId: 10,
+          payload: JSON.stringify({ id, method, ...extra })
+        }
+      });
+      const waitEnd = Date.now() + 2000;
+      while (!client.replies.some(r => r.id === id) && Date.now() < waitEnd) {
+        await new Promise(r => setTimeout(r, 10));
+      }
+      return client.replies.find(r => r.id === id)?.payload;
+    };
+
+    // SSH window routes status/detail/abort/clear/delete to remoteTelemetry
+    const sshStatus = await sendRpc(sshClient, 1, 'external.workers.status', { conversationId: 'c-remote', includeUnscoped: true });
+    assert.equal(sshStatus.ok, true);
+    assert.equal(sshStatus.active[0].sessionId, 'codex_remote01');
+
+    const sshDetail = await sendRpc(sshClient, 2, 'external.workers.detail', { sessionId: 'codex_remote01' });
+    assert.equal(sshDetail.ok, true);
+    assert.equal(sshDetail.session.cwd, '/srv/remote');
+
+    const sshAbort = await sendRpc(sshClient, 3, 'external.workers.abort', { sessionId: 'codex_remote01' });
+    assert.equal(sshAbort.ok, true);
+    assert.equal(sshAbort.signaled, true);
+
+    const sshClear = await sendRpc(sshClient, 4, 'external.workers.clear', { conversationId: 'c-remote' });
+    assert.equal(sshClear.ok, true);
+    assert.equal(sshClear.clearedCount, 2);
+
+    const sshDelete = await sendRpc(sshClient, 5, 'external.workers.delete', { sessionId: 'codex_remote01' });
+    assert.equal(sshDelete.ok, true);
+    assert.equal(sshDelete.deleted, true);
+
+    // SSH window routes send and steer to remoteTelemetry instead of local externalAgent
+    const sshSend = await sendRpc(sshClient, 6, 'external.workers.send', { sessionId: 'codex_remote01', prompt: 'follow up', permission: 'full-access' });
+    assert.equal(sshSend.ok, true);
+    assert.equal(sshSend.started, true);
+    assert.equal(sshSend.sessionId, 'codex_remote01');
+
+    const sshSteer = await sendRpc(sshClient, 7, 'external.workers.steer', { sessionId: 'api_remote01', message: 'check edge cases', replyTo: 'q_1' });
+    assert.equal(sshSteer.ok, true);
+    assert.equal(sshSteer.queued, true);
+    assert.equal(sshSteer.resolvedQuestionId, 'q_1');
+
+    // Pending SSH host returns ssh-host-pending consistently for status, clear, and steer
+    const pendingStatus = await sendRpc(pendingClient, 11, 'external.workers.status', { conversationId: 'c-pending' });
+    assert.equal(pendingStatus.ok, false);
+    assert.equal(pendingStatus.code, 'ssh-host-pending');
+    const pendingClear = await sendRpc(pendingClient, 12, 'external.workers.clear', { conversationId: 'c-pending' });
+    assert.equal(pendingClear.ok, false);
+    assert.equal(pendingClear.code, 'ssh-host-pending');
+    const pendingSteer = await sendRpc(pendingClient, 13, 'external.workers.steer', { sessionId: 'api_remote01', message: 'wait' });
+    assert.equal(pendingSteer.ok, false);
+    assert.equal(pendingSteer.code, 'ssh-host-pending');
+
+    // None of the SSH calls touched local externalAgent
+    assert.equal(localCalls.length, 0);
+    assert.deepEqual(remoteCalls.map(c => c.method), ['status', 'detail', 'abort', 'clear', 'delete', 'send', 'steer']);
+    assert.deepEqual(remoteCalls[5].params, { sessionId: 'codex_remote01', prompt: 'follow up', permission: 'full-access' });
+    assert.deepEqual(remoteCalls[6].params, { sessionId: 'api_remote01', message: 'check edge cases', replyTo: 'q_1' });
+    assert.equal(remoteCalls.every(c => c.host === 'homelab'), true);
+
+    // Local window still uses local externalAgent
+    const localStatus = await sendRpc(localClient, 8, 'external.workers.status', { conversationId: 'c-local' });
+    assert.equal(localStatus.ok, true);
+    assert.equal(localStatus.active[0].sessionId, 'codex_local01');
+    assert.equal(localCalls.length, 1);
+    assert.equal(localCalls[0].method, 'status');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SSH remote external setup bundles, merges non-destructively, updates remote settings, and uninstalls cleanly', async () => {
+  const {
+    buildRemoteExternalBundle,
+    applyRemoteExternalBundle,
+    inspectRemoteExternalSetup,
+    updateRemoteExternalSettings,
+    removeRemoteExternalSetup,
+    shellQuotePosix
+  } = await import('../lib/ssh-external-setup.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-ext-setup-'));
+  const remoteHome = join(dir, 'remote-home');
+  const remoteDataDir = join(remoteHome, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  const configDir = join(remoteHome, '.gemini', 'config');
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, 'mcp_config.json'), JSON.stringify({
+    mcpServers: { existing_server: { command: 'python3', args: ['srv.py'] } }
+  }));
+  writeFileSync(join(configDir, 'hooks.json'), JSON.stringify({
+    'custom/keep-hook': { enabled: true, PreToolUse: [] }
+  }));
+
+  try {
+    const { fileURLToPath } = await import('node:url');
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const built = buildRemoteExternalBundle(repoRoot);
+    assert.ok(built.version);
+    assert.ok(built.fileCount > 10);
+
+    const before = inspectRemoteExternalSetup({ home: remoteHome, dataDir: remoteDataDir });
+    assert.equal(before.installed, false);
+
+    const installed = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64,
+      nodePath: '/opt/node/bin/node',
+      initialSettings: { externalPermission: 'full-access', externalWorkerTarget: 'codex::gpt-6.3-astra' }
+    });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.reconnectRequired, true);
+    assert.equal(installed.setup.installed, true);
+    assert.equal(installed.setup.installMode, 'standalone');
+    assert.equal(installed.setup.mcpConfigured, true);
+    assert.equal(installed.setup.hookConfigured, true);
+    assert.equal(installed.setup.skillConfigured, true);
+    assert.equal(installed.setup.wakeupSidecarConfigured, true);
+    assert.equal(installed.setup.wakeupSidecarMissing, false);
+    assert.equal(installed.setup.runtimeVersion, built.version);
+    assert.equal(installed.setup.settings.externalPermission, 'full-access');
+    assert.equal(installed.setup.settings.externalNativeWakeup, true);
+    assert.equal(installed.setup.dataDirConfigured, true);
+    assert.equal(installed.setup.paths.dataDir, remoteDataDir);
+    const wakeupPluginDir = join(configDir, 'plugins', 'agy-powertools-wakeup');
+    const wakeupPlugin = JSON.parse(readFileSync(join(wakeupPluginDir, 'plugin.json'), 'utf8'));
+    assert.equal(wakeupPlugin.name, 'agy-powertools-wakeup');
+    const wakeupSidecar = JSON.parse(readFileSync(join(wakeupPluginDir, 'sidecars', 'wakeup', 'sidecar.json'), 'utf8'));
+    assert.equal(wakeupSidecar.command, '/opt/node/bin/node');
+    assert.deepEqual(wakeupSidecar.args, [join(remoteHome, '.local', 'share', 'agy-powertools-mcp', 'scripts', 'external-wakeup-sidecar.mjs')]);
+    assert.equal(wakeupSidecar.env.AGY_POWERTOOLS_DATA_DIR, remoteDataDir);
+    assert.equal(wakeupSidecar.env.NODE_USE_ENV_PROXY, '0');
+    assert.equal(existsSync(join(wakeupPluginDir, '.agy-powertools-managed.json')), true);
+
+    // Existing unrelated MCP servers and hooks were preserved
+    const mergedMcp = JSON.parse(readFileSync(join(configDir, 'mcp_config.json'), 'utf8'));
+    assert.ok(mergedMcp.mcpServers.existing_server);
+    assert.equal(mergedMcp.mcpServers['agy-powertools_external'].command, '/opt/node/bin/node');
+    assert.equal(mergedMcp.mcpServers['agy-powertools_external'].env.AGY_POWERTOOLS_DATA_DIR, remoteDataDir);
+    const mergedHooks = JSON.parse(readFileSync(join(configDir, 'hooks.json'), 'utf8'));
+    assert.ok(mergedHooks['custom/keep-hook']);
+    assert.ok(mergedHooks['agy-powertools/external-wakeup']);
+    assert.ok(mergedHooks['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command.startsWith(`AGY_POWERTOOLS_DATA_DIR=${shellQuotePosix(remoteDataDir)} `));
+
+    // Remote settings update validates and persists cleanly
+    const updated = updateRemoteExternalSettings({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      patch: { externalPermission: 'workspace-write', externalAllowModelOverride: true, externalCodexEffort: 'high', externalNativeWakeup: false }
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.settings.externalPermission, 'workspace-write');
+    assert.equal(updated.settings.externalAllowModelOverride, true);
+    assert.equal(updated.settings.externalCodexEffort, 'high');
+    assert.equal(updated.settings.externalNativeWakeup, false);
+
+    const badPerm = updateRemoteExternalSettings({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      patch: { externalPermission: 'invalid-perm' }
+    });
+    assert.equal(badPerm.ok, false);
+    assert.equal(badPerm.code, 'invalid-permission');
+
+    // Uninstall removes only Powertools entries and preserves user's other configs
+    const removed = removeRemoteExternalSetup({ home: remoteHome, dataDir: remoteDataDir });
+    assert.equal(removed.ok, true);
+    assert.equal(removed.setup.installed, false);
+    const afterMcp = JSON.parse(readFileSync(join(configDir, 'mcp_config.json'), 'utf8'));
+    assert.ok(afterMcp.mcpServers.existing_server);
+    assert.equal(afterMcp.mcpServers['agy-powertools_external'], undefined);
+    const afterHooks = JSON.parse(readFileSync(join(configDir, 'hooks.json'), 'utf8'));
+    assert.ok(afterHooks['custom/keep-hook']);
+    assert.equal(afterHooks['agy-powertools/external-wakeup'], undefined);
+    assert.equal(removed.removed.wakeupSidecar, true);
+    assert.equal(existsSync(wakeupPluginDir), false);
+
+    // Malformed user mcp_config.json is never clobbered
+    writeFileSync(join(configDir, 'mcp_config.json'), '{ bad json');
+    const refused = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, 'mcp-config-invalid');
+    assert.equal(readFileSync(join(configDir, 'mcp_config.json'), 'utf8'), '{ bad json');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone remote setup uses GC-proof data storage and migrates legacy plugin data while plugin mode stays in plugin_data', async () => {
+  const {
+    buildRemoteExternalBundle,
+    applyRemoteExternalBundle,
+    inspectRemoteExternalSetup,
+    remoteExternalPaths,
+    resolveRemoteExternalDataDir,
+    resolveRemoteExternalInstallDataDir,
+    shellQuotePosix
+  } = await import('../lib/ssh-external-setup.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-data-migration-'));
+  const legacyDataDir = join(dir, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  const paths = remoteExternalPaths({ home: dir });
+  try {
+    assert.equal(paths.dataDir, join(dir, '.local', 'share', 'agy-powertools-data'));
+    assert.equal(paths.legacyPluginDataDir, legacyDataDir);
+    assert.equal(resolveRemoteExternalDataDir({ home: dir, env: { AGY_POWERTOOLS_DATA_DIR: paths.dataDir, PLUGIN_DATA: join(dir, 'plugin_data', 'agy-powertools-wakeup') } }), paths.dataDir);
+    assert.equal(resolveRemoteExternalInstallDataDir({ home: dir, env: { AGY_POWERTOOLS_DATA_DIR: paths.dataDir, PLUGIN_DATA: join(dir, 'plugin_data', 'agy-powertools-wakeup') } }), paths.dataDir);
+    const pluginDataOverride = join(dir, 'custom-plugin-data-override');
+    assert.equal(resolveRemoteExternalInstallDataDir({ home: dir, env: { PLUGIN_DATA: pluginDataOverride } }), pluginDataOverride);
+    mkdirSync(join(legacyDataDir, 'external-workers', 'sessions'), { recursive: true });
+    writeFileSync(join(legacyDataDir, 'settings.json'), JSON.stringify({ externalWorkerTarget: 'codex::gpt-6.3', externalPermission: 'workspace-write', externalCodexEffort: 'high', externalAllowModelOverride: true }));
+    const legacyProviders = JSON.stringify({ providers: [{ id: 'legacy-provider', name: 'Legacy provider', protocol: 'openai-compatible', baseUrl: 'https://example.test/v1', apiKey: 'legacy-secret', models: ['model-a'] }] });
+    writeFileSync(join(legacyDataDir, 'ai-providers.json'), legacyProviders);
+    writeFileSync(join(legacyDataDir, 'external-workers', 'sessions', 'worker.json'), '{"sessionId":"ext_old"}');
+    const { fileURLToPath } = await import('node:url');
+    const bundle = buildRemoteExternalBundle(fileURLToPath(new URL('..', import.meta.url)));
+    const deployed = applyRemoteExternalBundle({ home: dir, bundleBase64: bundle.bundleBase64 });
+    assert.equal(deployed.ok, true);
+    assert.equal(deployed.setup.paths.dataDir, paths.standaloneDataDir);
+    assert.equal(deployed.setup.dataDirConfigured, true);
+    const migrated = JSON.parse(readFileSync(join(paths.dataDir, 'settings.json'), 'utf8'));
+    assert.equal(migrated.externalWorkerTarget, 'codex::gpt-6.3');
+    assert.equal(migrated.externalPermission, 'workspace-write');
+    assert.equal(migrated.externalCodexEffort, 'high');
+    assert.equal(migrated.externalAllowModelOverride, true);
+    assert.equal(readFileSync(join(paths.dataDir, 'external-workers', 'sessions', 'worker.json'), 'utf8'), '{"sessionId":"ext_old"}');
+    assert.equal(readFileSync(join(paths.dataDir, 'ai-providers.json'), 'utf8'), legacyProviders);
+    if (process.platform !== 'win32') assert.equal(statSync(join(paths.dataDir, 'ai-providers.json')).mode & 0o777, 0o600);
+    writeFileSync(join(legacyDataDir, 'ai-providers.json'), '{"providers":[]}');
+    const redeployed = applyRemoteExternalBundle({ home: dir, bundleBase64: bundle.bundleBase64 });
+    assert.equal(redeployed.ok, true);
+    assert.equal(readFileSync(join(paths.dataDir, 'ai-providers.json'), 'utf8'), legacyProviders, 'migration must not overwrite an existing providers file');
+    const mcp = JSON.parse(readFileSync(paths.mcpConfigPath, 'utf8'));
+    assert.equal(mcp.mcpServers['agy-powertools_external'].env.AGY_POWERTOOLS_DATA_DIR, paths.standaloneDataDir);
+    const hooks = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
+    assert.ok(hooks['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command.includes(`AGY_POWERTOOLS_DATA_DIR=${shellQuotePosix(paths.standaloneDataDir)}`));
+    const sidecar = JSON.parse(readFileSync(paths.wakeupSidecarConfigPath, 'utf8'));
+    assert.equal(sidecar.env.AGY_POWERTOOLS_DATA_DIR, paths.standaloneDataDir);
+
+    delete mcp.mcpServers['agy-powertools_external'].env.AGY_POWERTOOLS_DATA_DIR;
+    writeFileSync(paths.mcpConfigPath, JSON.stringify(mcp));
+    const legacyHooks = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
+    const hook = legacyHooks['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0];
+    hook.command = hook.command.replace(`AGY_POWERTOOLS_DATA_DIR=${shellQuotePosix(paths.standaloneDataDir)} `, '');
+    writeFileSync(paths.hooksConfigPath, JSON.stringify(legacyHooks));
+    sidecar.env.AGY_POWERTOOLS_DATA_DIR = join(dir, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools-wakeup');
+    writeFileSync(paths.wakeupSidecarConfigPath, JSON.stringify(sidecar));
+    const legacySetup = inspectRemoteExternalSetup({ home: dir });
+    assert.equal(legacySetup.installed, true);
+    assert.equal(legacySetup.dataDirConfigured, false);
+    assert.equal(legacySetup.hookConfigured, false);
+
+    const pluginDir = paths.pluginDir;
+    writeFileSync(paths.mcpConfigPath, JSON.stringify({ mcpServers: {} }));
+    mkdirSync(join(pluginDir, 'lib'), { recursive: true });
+    writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({ name: 'agy-powertools', version: '2.21.0' }));
+    writeFileSync(join(pluginDir, 'lib', 'external-agent.mjs'), 'export {};');
+    writeFileSync(join(pluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+    const pluginDataDir = resolveRemoteExternalDataDir({ home: dir, appDataDir: join(dir, '.gemini', 'antigravity'), env: {} });
+    assert.equal(pluginDataDir, legacyDataDir);
+    const pluginInspection = inspectRemoteExternalSetup({ home: dir });
+    assert.equal(pluginInspection.installMode, 'plugin');
+    assert.equal(pluginInspection.dataDirConfigured, true);
+    assert.equal(pluginInspection.paths.dataDir, legacyDataDir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy AI provider migration rejects source and destination symlinks', async t => {
+  const { applyRemoteExternalBundle, buildRemoteExternalBundle, remoteExternalPaths } = await import('../lib/ssh-external-setup.mjs');
+  const { fileURLToPath } = await import('node:url');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-provider-symlink-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bundle = buildRemoteExternalBundle(fileURLToPath(new URL('..', import.meta.url)));
+  const sourceHome = join(dir, 'source-home');
+  const sourcePaths = remoteExternalPaths({ home: sourceHome });
+  const sourceTarget = join(dir, 'source-provider-secret.json');
+  mkdirSync(sourcePaths.legacyPluginDataDir, { recursive: true });
+  writeFileSync(sourceTarget, '{"providers":[{"id":"source-secret"}]}');
+  try {
+    symlinkSync(sourceTarget, join(sourcePaths.legacyPluginDataDir, 'ai-providers.json'));
+  } catch (error) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOTSUP'].includes(error?.code)) {
+      return t.skip('file symlink creation requires Windows Developer Mode or elevated privileges');
+    }
+    throw error;
+  }
+  const sourceResult = applyRemoteExternalBundle({ home: sourceHome, bundleBase64: bundle.bundleBase64 });
+  assert.equal(sourceResult.ok, true);
+  assert.equal(existsSync(join(sourcePaths.standaloneDataDir, 'ai-providers.json')), false, 'source symlinks must not be followed');
+
+  const destinationHome = join(dir, 'destination-home');
+  const destinationPaths = remoteExternalPaths({ home: destinationHome });
+  mkdirSync(destinationPaths.legacyPluginDataDir, { recursive: true });
+  writeFileSync(join(destinationPaths.legacyPluginDataDir, 'ai-providers.json'), '{"providers":[{"id":"legacy"}]}');
+  mkdirSync(destinationPaths.standaloneDataDir, { recursive: true });
+  const destinationTarget = join(dir, 'destination-provider-secret.json');
+  writeFileSync(destinationTarget, '{"providers":[{"id":"destination-secret"}]}');
+  symlinkSync(destinationTarget, join(destinationPaths.standaloneDataDir, 'ai-providers.json'));
+  const destinationResult = applyRemoteExternalBundle({ home: destinationHome, bundleBase64: bundle.bundleBase64 });
+  assert.equal(destinationResult.ok, true);
+  assert.equal(readFileSync(destinationTarget, 'utf8'), '{"providers":[{"id":"destination-secret"}]}', 'destination symlinks must not be overwritten');
+});
+
+test('first remoteInstall migrates legacy data into the standalone directory used by every later SSH worker RPC', async () => {
+  const { buildRemoteExternalBundle, remoteExternalPaths } = await import('../lib/ssh-external-setup.mjs');
+  const { fileURLToPath } = await import('node:url');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-first-remote-install-'));
+  const remoteHome = join(dir, 'remote-home');
+  const appDataDir = join(dir, 'custom-antigravity-data');
+  const legacyDataDir = join(appDataDir, 'plugin_data', 'agy-powertools');
+  const paths = remoteExternalPaths({ home: remoteHome, appDataDir });
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const { bundleBase64 } = buildRemoteExternalBundle(repoRoot);
+
+  try {
+    const legacyPluginDir = join(remoteHome, '.gemini', 'config', 'plugins', 'agy-powertools');
+    mkdirSync(join(legacyPluginDir, 'lib'), { recursive: true });
+    writeFileSync(join(legacyPluginDir, 'package.json'), JSON.stringify({ name: 'agy-powertools', version: '2.21.0' }));
+    writeFileSync(join(legacyPluginDir, 'lib', 'external-agent.mjs'), 'export {};');
+    writeFileSync(join(legacyPluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+    mkdirSync(join(legacyDataDir, 'external-workers'), { recursive: true });
+    writeFileSync(join(legacyDataDir, 'settings.json'), JSON.stringify({ externalWorkerTarget: 'legacy-target', externalPermission: 'workspace-write' }));
+    const legacyProviders = JSON.stringify({ providers: [{ id: 'legacy-provider', name: 'Legacy provider', apiKey: 'legacy-secret' }] });
+    writeFileSync(join(legacyDataDir, 'ai-providers.json'), legacyProviders);
+    writeFileSync(join(legacyDataDir, 'external-workers', 'live-status.json'), JSON.stringify({
+      version: 2,
+      updatedAt: Date.now(),
+      active: [],
+      recent: [{ sessionId: 'legacy_worker_1', status: 'completed', updatedAt: Date.now(), finishedAt: Date.now() }]
+    }));
+
+    const workerCodePath = join(dir, 'remote-worker.cjs');
+    writeFileSync(workerCodePath, buildRemoteWorkerCode());
+    const childEnv = { ...process.env, HOME: remoteHome, USERPROFILE: remoteHome, ANTIGRAVITY_APP_DATA_DIR: appDataDir };
+    delete childEnv.AGY_POWERTOOLS_DATA_DIR;
+    delete childEnv.PLUGIN_DATA;
+    delete childEnv.AGY_POWERTOOLS_PLUGIN_DIR;
+    const runWorkerRpc = (reqId, method, params) => new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, ['--no-warnings', workerCodePath], { env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdoutBuf = '';
+      let settled = false;
+      const done = (err, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { child.kill(); } catch {}
+        err ? rejectPromise(err) : resolvePromise(value);
+      };
+      const timer = setTimeout(() => done(new Error(`worker RPC timed out: ${method}`)), 15000);
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        stdoutBuf += chunk;
+        for (;;) {
+          const index = stdoutBuf.indexOf('\n');
+          if (index < 0) break;
+          const line = stdoutBuf.slice(0, index).trim();
+          stdoutBuf = stdoutBuf.slice(index + 1);
+          if (!line.startsWith('__AGY_PT__:')) continue;
+          const message = JSON.parse(line.slice('__AGY_PT__:'.length));
+          if (message.type === 'ready') child.stdin.write(JSON.stringify({ id: reqId, method, params }) + '\n');
+          else if (message.type === 'res' && message.id === reqId) done(null, message.result);
+          else if (message.type === 'error') done(new Error(message.message || 'remote worker failed to boot'));
+        }
+      });
+      child.once('error', error => done(error));
+      child.stderr.setEncoding('utf8');
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.once('exit', code => {
+        if (!settled && code !== 0) done(new Error(`remote worker exited (${code}): ${stderr}`));
+      });
+    });
+
+    const install = await runWorkerRpc(1, 'external.workers.remoteInstall', { bundleBase64 });
+    assert.equal(install.ok, true);
+    assert.equal(install.setup.paths.dataDir, paths.standaloneDataDir);
+    assert.equal(readFileSync(join(paths.standaloneDataDir, 'settings.json'), 'utf8').includes('legacy-target'), true);
+    assert.equal(readFileSync(join(paths.standaloneDataDir, 'ai-providers.json'), 'utf8'), legacyProviders);
+    assert.equal(readFileSync(join(paths.standaloneDataDir, 'external-workers', 'live-status.json'), 'utf8').includes('legacy_worker_1'), true);
+
+    const mcp = JSON.parse(readFileSync(paths.mcpConfigPath, 'utf8'));
+    assert.equal(mcp.mcpServers['agy-powertools_external'].env.AGY_POWERTOOLS_DATA_DIR, paths.standaloneDataDir);
+    const hooks = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
+    assert.ok(hooks['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command.includes(paths.standaloneDataDir));
+    const sidecar = JSON.parse(readFileSync(paths.wakeupSidecarConfigPath, 'utf8'));
+    assert.equal(sidecar.env.AGY_POWERTOOLS_DATA_DIR, paths.standaloneDataDir);
+
+    const runtimeAgent = join(paths.standaloneRuntimeDir, 'lib', 'external-agent.mjs');
+    const sendLog = join(dir, 'send-data-dir.json');
+    writeFileSync(runtimeAgent, `
+      import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+      export function createExternalAgentService({ dataDir }) {
+        return {
+          async listWorkers() {
+            return { ok: true, receivedDataDir: dataDir, hasMigratedProviders: existsSync(dataDir + '/ai-providers.json') };
+          },
+          async continueWorker(args) {
+            writeFileSync(${JSON.stringify(sendLog)}, JSON.stringify({ dataDir, ...args }));
+            return { ok: true, sessionId: args.sessionId };
+          }
+        };
+      }
+    `);
+    const list = await runWorkerRpc(2, 'external.workers.list', {});
+    assert.equal(list.ok, true);
+    assert.equal(list.receivedDataDir, paths.standaloneDataDir);
+    assert.equal(list.hasMigratedProviders, true);
+    assert.equal(list.remoteSetup.paths.dataDir, paths.standaloneDataDir);
+
+    const settings = await runWorkerRpc(3, 'external.workers.remoteSettings', { patch: { externalPermission: 'workspace-exec' } });
+    assert.equal(settings.ok, true);
+    assert.equal(settings.remoteSetup.paths.dataDir, paths.standaloneDataDir);
+    const status = await runWorkerRpc(4, 'external.workers.status', { sessionId: 'legacy_worker_1' });
+    assert.equal(status.ok, true);
+    assert.equal(status.found, true);
+    assert.equal(status.worker.sessionId, 'legacy_worker_1');
+    assert.equal(status.configuredPermission, 'workspace-exec');
+
+    const sent = await runWorkerRpc(5, 'external.workers.send', { sessionId: 'legacy_worker_1', prompt: 'check data directory' });
+    assert.equal(sent.ok, true);
+    const sendRecord = JSON.parse(readFileSync(sendLog, 'utf8'));
+    assert.equal(sendRecord.dataDir, paths.standaloneDataDir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SSH remote external setup hardens bundle decoding, ownership boundaries, POSIX quoting, missing-hook state, and serviceTier normalization', async () => {
+  const { gzipSync, gunzipSync } = await import('node:zlib');
+  const {
+    buildRemoteExternalBundle,
+    applyRemoteExternalBundle,
+    inspectRemoteExternalSetup,
+    removeRemoteExternalSetup,
+    isSafeToManageWakeupPluginDir,
+    remoteExternalPaths,
+    shellQuotePosix
+  } = await import('../lib/ssh-external-setup.mjs');
+  const {
+    buildNormalizedSessionDetail,
+    sanitizeWorkerRuntimeEnv,
+    saveWorkerRuntimeEnv,
+    readWorkerRuntimeEnv
+  } = await import('../lib/external-worker-store.mjs');
+
+  // runtime-env allowlist preserves safe proxy/PATH/CA entries and strips secrets & proxy credentials
+  const sanitizedEnv = sanitizeWorkerRuntimeEnv({
+    PATH: '/opt/bin:/usr/bin',
+    http_proxy: 'http://127.0.0.1:9999',
+    https_proxy: 'socks5://127.0.0.1:1080',
+    all_proxy: 'http://alice:secret@127.0.0.1:9999',
+    HTTP_PROXY: 'file:///etc/passwd',
+    no_proxy: 'localhost,127.0.0.1',
+    SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+    CODEX_HOME: '/home/dev/.codex',
+    OPENAI_API_KEY: 'sk-secret',
+    GITHUB_TOKEN: 'ghp_secret'
+  });
+  assert.deepEqual(sanitizedEnv, {
+    PATH: '/opt/bin:/usr/bin',
+    http_proxy: 'http://127.0.0.1:9999',
+    https_proxy: 'socks5://127.0.0.1:1080',
+    no_proxy: 'localhost,127.0.0.1',
+    SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+    CODEX_HOME: '/home/dev/.codex'
+  });
+  const envRoundTripDir = mkdtempSync(join(tmpdir(), 'agy-runtime-env-'));
+  try {
+    assert.equal(saveWorkerRuntimeEnv(envRoundTripDir, {
+      http_proxy: 'http://127.0.0.1:9999',
+      HTTPS_PROXY: 'http://user:pass@127.0.0.1:9999',
+      OPENAI_API_KEY: 'sk-nope'
+    }), true);
+    assert.deepEqual(readWorkerRuntimeEnv(envRoundTripDir), {
+      http_proxy: 'http://127.0.0.1:9999'
+    });
+  } finally {
+    rmSync(envRoundTripDir, { recursive: true, force: true });
+  }
+
+  // POSIX shell quoting handles spaces and embedded single quotes cleanly
+  assert.equal(shellQuotePosix('/opt/node/bin/node'), '/opt/node/bin/node');
+  assert.equal(shellQuotePosix("/opt/my 'node' v24/bin/node"), "'/opt/my '\"'\"'node'\"'\"' v24/bin/node'");
+
+  // serviceTier normalization keeps valid tiers and strips invalid / control-char values
+  const validDetail = buildNormalizedSessionDetail({ sessionId: 'codex_tier01', backend: 'codex', serviceTier: 'priority', turns: [] });
+  assert.equal(validDetail.serviceTier, 'priority');
+  const badDetail = buildNormalizedSessionDetail({ sessionId: 'codex_tier02', backend: 'codex', serviceTier: 'bad tier\n!', turns: [] });
+  assert.equal(badDetail.serviceTier, undefined);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-ext-harden-'));
+  const remoteHome = join(dir, 'remote-home');
+  const remoteDataDir = join(remoteHome, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  const paths = remoteExternalPaths({ home: remoteHome, dataDir: remoteDataDir });
+
+  try {
+    // 1. Gzip bomb exceeding maxOutputLength is rejected before JSON parsing
+    const bombB64 = gzipSync(Buffer.alloc(30 * 1024 * 1024, 0x41)).toString('base64');
+    const bombRes = applyRemoteExternalBundle({ home: remoteHome, dataDir: remoteDataDir, bundleBase64: bombB64 });
+    assert.equal(bombRes.ok, false);
+    assert.equal(bombRes.code, 'bundle-too-large');
+
+    // 2. Duplicate file paths and incomplete bundles are rejected before touching disk
+    const makeBundle = files => gzipSync(Buffer.from(JSON.stringify({
+      format: 1,
+      id: 'agy-powertools-remote-mcp',
+      version: '2.21.0-beta.8',
+      files
+    }), 'utf8')).toString('base64');
+    const dupRes = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: makeBundle([
+        { path: 'package.json', data: Buffer.from('{"name":"agy-powertools","version":"1.0.0"}').toString('base64') },
+        { path: 'package.json', data: Buffer.from('{"name":"agy-powertools","version":"1.0.0"}').toString('base64') }
+      ])
+    });
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.code, 'invalid-bundle');
+
+    const incompleteRes = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: makeBundle([
+        { path: 'package.json', data: Buffer.from('{"name":"agy-powertools","version":"1.0.0"}').toString('base64') },
+        { path: 'lib/external-agent.mjs', data: Buffer.from('export {};').toString('base64') }
+      ])
+    });
+    assert.equal(incompleteRes.ok, false);
+    assert.equal(incompleteRes.code, 'incomplete-bundle');
+
+    // 3. Unmanaged existing runtime or skill directories are never overwritten or deleted
+    const { fileURLToPath } = await import('node:url');
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const built = buildRemoteExternalBundle(repoRoot);
+    const withoutWakeupSidecar = JSON.parse(gunzipSync(Buffer.from(built.bundleBase64, 'base64')).toString('utf8'));
+    withoutWakeupSidecar.files = withoutWakeupSidecar.files.filter(file => file.path !== 'scripts/external-wakeup-sidecar.mjs');
+    const missingSidecarBundle = gzipSync(Buffer.from(JSON.stringify(withoutWakeupSidecar))).toString('base64');
+    const missingSidecarRes = applyRemoteExternalBundle({ home: remoteHome, dataDir: remoteDataDir, bundleBase64: missingSidecarBundle });
+    assert.equal(missingSidecarRes.ok, false);
+    assert.equal(missingSidecarRes.code, 'incomplete-bundle');
+    assert.match(missingSidecarRes.error, /external-wakeup-sidecar\.mjs/);
+
+    mkdirSync(paths.standaloneRuntimeDir, { recursive: true });
+    writeFileSync(join(paths.standaloneRuntimeDir, 'user-custom.txt'), 'keep me');
+    const unmanagedRuntimeRes = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64
+    });
+    assert.equal(unmanagedRuntimeRes.ok, false);
+    assert.equal(unmanagedRuntimeRes.code, 'unmanaged-runtime-dir');
+    assert.equal(readFileSync(join(paths.standaloneRuntimeDir, 'user-custom.txt'), 'utf8'), 'keep me');
+    rmSync(paths.standaloneRuntimeDir, { recursive: true, force: true });
+
+    mkdirSync(paths.skillDir, { recursive: true });
+    writeFileSync(join(paths.skillDir, 'notes.md'), 'user skill notes');
+    const unmanagedSkillRes = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64
+    });
+    assert.equal(unmanagedSkillRes.ok, false);
+    assert.equal(unmanagedSkillRes.code, 'unmanaged-skill-dir');
+    assert.equal(readFileSync(join(paths.skillDir, 'notes.md'), 'utf8'), 'user skill notes');
+    rmSync(paths.skillDir, { recursive: true, force: true });
+
+    mkdirSync(paths.wakeupPluginDir, { recursive: true });
+    writeFileSync(join(paths.wakeupPluginDir, 'user.txt'), 'preserve');
+    const unmanagedWakeupRes = applyRemoteExternalBundle({ home: remoteHome, dataDir: remoteDataDir, bundleBase64: built.bundleBase64 });
+    assert.equal(unmanagedWakeupRes.ok, false);
+    assert.equal(unmanagedWakeupRes.code, 'unmanaged-wakeup-plugin-dir');
+    assert.equal(readFileSync(join(paths.wakeupPluginDir, 'user.txt'), 'utf8'), 'preserve');
+    assert.equal(existsSync(paths.standaloneRuntimeDir), false, 'ownership validation precedes all writes');
+    rmSync(paths.wakeupPluginDir, { recursive: true, force: true });
+    const foreignWakeupDir = join(dir, 'foreign-wakeup');
+    mkdirSync(foreignWakeupDir);
+    mkdirSync(join(remoteHome, '.gemini', 'config', 'plugins'), { recursive: true });
+    const symlinkDirType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(foreignWakeupDir, paths.wakeupPluginDir, symlinkDirType);
+    const symlinkWakeupRes = applyRemoteExternalBundle({ home: remoteHome, dataDir: remoteDataDir, bundleBase64: built.bundleBase64 });
+    assert.equal(symlinkWakeupRes.ok, false);
+    assert.equal(symlinkWakeupRes.code, 'unmanaged-wakeup-plugin-dir');
+    assert.equal(existsSync(paths.standaloneRuntimeDir), false);
+    unlinkSync(paths.wakeupPluginDir);
+    symlinkSync(join(dir, 'missing-wakeup-target'), paths.wakeupPluginDir, symlinkDirType);
+    assert.equal(isSafeToManageWakeupPluginDir(paths.wakeupPluginDir), false);
+    const danglingWakeupRes = applyRemoteExternalBundle({ home: remoteHome, dataDir: remoteDataDir, bundleBase64: built.bundleBase64 });
+    assert.equal(danglingWakeupRes.ok, false);
+    assert.equal(danglingWakeupRes.code, 'unmanaged-wakeup-plugin-dir');
+    assert.equal(existsSync(paths.standaloneRuntimeDir), false);
+    unlinkSync(paths.wakeupPluginDir);
+
+    // 4. Node path with spaces quotes hook command cleanly and missing hook sets hookMissing=true
+    const spacedNode = '/opt/my node/bin/node';
+    const deployed = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64,
+      nodePath: spacedNode
+    });
+    assert.equal(deployed.ok, true);
+    assert.equal(deployed.setup.hookMissing, false);
+    const hooksAfterDeploy = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
+    const hookCmd = hooksAfterDeploy['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command;
+    assert.ok(hookCmd.startsWith(`AGY_POWERTOOLS_DATA_DIR=${shellQuotePosix(remoteDataDir)} '/opt/my node/bin/node' `));
+
+    // Remove hooks.json and verify inspect reports installed=true + hookMissing=true
+    rmSync(paths.hooksConfigPath, { force: true });
+    const missingHookState = inspectRemoteExternalSetup({ home: remoteHome, dataDir: remoteDataDir });
+    assert.equal(missingHookState.installed, true);
+    assert.equal(missingHookState.hookConfigured, false);
+    assert.equal(missingHookState.hookMissing, true);
+
+    // 5. Uninstall preserves custom non-standalone MCP & hook entries
+    writeFileSync(paths.mcpConfigPath, JSON.stringify({
+      mcpServers: {
+        'agy-powertools_external': { command: '/usr/bin/node', args: ['/custom/path/scripts/external-agent-mcp.mjs'] }
+      }
+    }));
+    writeFileSync(paths.hooksConfigPath, JSON.stringify({
+      'agy-powertools/external-wakeup': {
+        enabled: true,
+        PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: '/usr/bin/node /custom/path/scripts/external-worker-hook.mjs' }] }]
+      }
+    }));
+    const uninstallRes = removeRemoteExternalSetup({ home: remoteHome, dataDir: remoteDataDir });
+    assert.equal(uninstallRes.ok, true);
+    assert.equal(uninstallRes.removed.mcp, false);
+    assert.equal(uninstallRes.removed.hook, false);
+    assert.equal(uninstallRes.removed.runtime, true);
+    assert.equal(uninstallRes.removed.skill, true);
+    const preservedMcp = JSON.parse(readFileSync(paths.mcpConfigPath, 'utf8'));
+    assert.ok(preservedMcp.mcpServers['agy-powertools_external']);
+    const preservedHooks = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
+    assert.ok(preservedHooks['agy-powertools/external-wakeup']);
+
+    // 6. Non-node Electron executable sets ELECTRON_RUN_AS_NODE=1 in both hook command and mcp_config env
+    const electronPath = '/Applications/Antigravity.app/Contents/MacOS/Antigravity';
+    const electronDeployed = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64,
+      nodePath: electronPath
+    });
+    assert.equal(electronDeployed.ok, true);
+    assert.equal(electronDeployed.setup.hookConfigured, true);
+    const electronMcp = JSON.parse(readFileSync(paths.mcpConfigPath, 'utf8'));
+    assert.equal(electronMcp.mcpServers['agy-powertools_external'].env.ELECTRON_RUN_AS_NODE, '1');
+    const electronSidecar = JSON.parse(readFileSync(paths.wakeupSidecarConfigPath, 'utf8'));
+    assert.equal(electronSidecar.env.ELECTRON_RUN_AS_NODE, '1');
+    const electronHooks = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
+    const electronHookCmd = electronHooks['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command;
+    assert.ok(electronHookCmd.startsWith(`AGY_POWERTOOLS_DATA_DIR=${shellQuotePosix(remoteDataDir)} ELECTRON_RUN_AS_NODE=1 ${electronPath} `));
+
+    // Legacy hook without ELECTRON_RUN_AS_NODE=1 under Electron host flags hookConfigured=false
+    writeFileSync(paths.hooksConfigPath, JSON.stringify({
+      'agy-powertools/external-wakeup': {
+        enabled: true,
+        PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: `'${electronPath}' '${join(paths.standaloneRuntimeDir, 'scripts', 'external-worker-hook.mjs')}'` }] }]
+      }
+    }));
+    const sidecarWithoutElectronMode = JSON.parse(readFileSync(paths.wakeupSidecarConfigPath, 'utf8'));
+    delete sidecarWithoutElectronMode.env.ELECTRON_RUN_AS_NODE;
+    writeFileSync(paths.wakeupSidecarConfigPath, JSON.stringify(sidecarWithoutElectronMode));
+    const legacyElectronHookInspect = inspectRemoteExternalSetup({ home: remoteHome, dataDir: remoteDataDir, nodePath: electronPath });
+    assert.equal(legacyElectronHookInspect.hookConfigured, false);
+    assert.equal(legacyElectronHookInspect.hookMissing, true);
+    assert.equal(legacyElectronHookInspect.wakeupSidecarConfigured, false);
+    assert.equal(legacyElectronHookInspect.wakeupSidecarMissing, true);
+
+    // 7. Standalone mcp_config takes precedence over an older coexisting plugins/agy-powertools directory
+    const legacyPluginDir = join(remoteHome, '.gemini', 'config', 'plugins', 'agy-powertools');
+    mkdirSync(join(legacyPluginDir, 'lib'), { recursive: true });
+    writeFileSync(join(legacyPluginDir, 'package.json'), JSON.stringify({ name: 'agy-powertools', version: '2.19.0' }));
+    writeFileSync(join(legacyPluginDir, 'lib', 'external-agent.mjs'), 'export {};');
+    writeFileSync(join(legacyPluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+    const coexistInspect = inspectRemoteExternalSetup({ home: remoteHome, dataDir: remoteDataDir });
+    assert.equal(coexistInspect.installMode, 'standalone');
+    assert.equal(coexistInspect.runtimeDir, realpathSync(paths.standaloneRuntimeDir));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SSH remote worker execution prioritizes standalone over coexisting legacy plugin, respects onlyIfInstalled, and defaults permission to read-only', async () => {
+  const { buildRemoteWorkerCode } = await import('../lib/ssh-remote.mjs');
+  const { buildRemoteExternalBundle, applyRemoteExternalBundle, remoteExternalPaths } = await import('../lib/ssh-external-setup.mjs');
+  const { spawn } = await import('node:child_process');
+  const { gzipSync } = await import('node:zlib');
+  const { fileURLToPath } = await import('node:url');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ssh-exec-prio-'));
+  const remoteHome = join(dir, 'remote-home');
+  const remoteDataDir = join(remoteHome, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  const paths = remoteExternalPaths({ home: remoteHome, dataDir: remoteDataDir });
+
+  try {
+    // 1. Before deploy, onlyIfInstalled skips writing settings.json
+    // 2. Deploy standalone AND create an older plugins/agy-powertools with marker
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const built = buildRemoteExternalBundle(repoRoot);
+    const deployed = applyRemoteExternalBundle({
+      home: remoteHome,
+      dataDir: remoteDataDir,
+      bundleBase64: built.bundleBase64,
+      initialSettings: { externalPermission: 'workspace-write' }
+    });
+    assert.equal(deployed.ok, true);
+    rmSync(paths.settingsPath, { force: true }); // simulate missing settings.json
+
+    const legacyPluginDir = join(remoteHome, '.gemini', 'config', 'plugins', 'agy-powertools');
+    mkdirSync(join(legacyPluginDir, 'lib'), { recursive: true });
+    writeFileSync(join(legacyPluginDir, 'package.json'), JSON.stringify({ name: 'agy-powertools', version: '2.19.0' }));
+    writeFileSync(join(legacyPluginDir, 'lib', 'external-agent.mjs'), 'export function createExternalAgentService(){ return { async listWorkers(){ return { ok: true, codex: { available: false, models: [] }, providers: [], sourceMarker: "legacy-plugin" }; } }; }');
+    writeFileSync(join(legacyPluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+
+    // Replace standalone external-agent.mjs with lightweight marker probe
+    writeFileSync(join(paths.standaloneRuntimeDir, 'lib', 'external-agent.mjs'), 'export function createExternalAgentService(){ return { async listWorkers(){ return { ok: true, codex: { available: false, models: [] }, providers: [], sourceMarker: "standalone" }; } }; }');
+
+    const workerCodePath = join(dir, 'remote-worker.cjs');
+    writeFileSync(workerCodePath, buildRemoteWorkerCode());
+    const runWorkerRpc = (reqId, method, params) => new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, ['--no-warnings', workerCodePath], {
+        env: { ...process.env, HOME: remoteHome, USERPROFILE: remoteHome, AGY_POWERTOOLS_DATA_DIR: remoteDataDir, PLUGIN_DATA: remoteDataDir },
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      let stdoutBuf = '';
+      let settled = false;
+      const done = (err, val) => { if (!settled) { settled = true; clearTimeout(timer); try { child.kill(); } catch {} err ? rejectPromise(err) : resolvePromise(val); } };
+      const timer = setTimeout(() => done(new Error('worker timed out')), 8000);
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        stdoutBuf += chunk;
+        for (;;) {
+          const idx = stdoutBuf.indexOf('\n');
+          if (idx < 0) break;
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line.startsWith('__AGY_PT__:')) continue;
+          const msg = JSON.parse(line.slice('__AGY_PT__:'.length));
+          if (msg.type === 'ready') {
+            child.stdin.write(JSON.stringify({ id: reqId, method, params }) + '\n');
+          } else if (msg.type === 'res' && msg.id === reqId) {
+            done(null, msg.result);
+          }
+        }
+      });
+      child.once('error', err => done(err));
+    });
+
+    const listReply = await runWorkerRpc(1, 'external.workers.list', {});
+    const statusReply = await runWorkerRpc(2, 'external.workers.status', {});
+    assert.equal(listReply.ok, true);
+    assert.equal(listReply.sourceMarker, 'standalone', 'standalone must take precedence over coexisting legacy plugin');
+    assert.equal(statusReply.configuredPermission, 'read-only', 'missing remote settings must default configuredPermission to read-only');
+
+    // Verify onlyIfInstalled skips writing settings when uninstalled
+    rmSync(paths.mcpConfigPath, { force: true });
+    const skippedRes = await runWorkerRpc(3, 'external.workers.remoteSettings', {
+      patch: { externalSubagents: true },
+      onlyIfInstalled: true
+    });
+    assert.equal(skippedRes.ok, true);
+    assert.equal(skippedRes.skipped, true);
+    assert.equal(existsSync(paths.settingsPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopRemoteWakeupSidecars stops only wakeup mode records and preserves inspector sidecars', async t => {
+  const { serveRuntime, runtimeRecords } = await import('../lib/runtime-control.mjs');
+  const { stopRemoteWakeupSidecars } = await import('../lib/ssh-external-setup.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-wakeup-stop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtimeDir = join(dir, 'runtime');
+  const start = mode => serveRuntime({
+    directory: runtimeDir,
+    version: 'test',
+    stop: async () => {},
+    health: () => ({ healthy: true, mode }),
+    exit: () => {}
+  });
+  const closeWakeup = await start('ssh-remote-wakeup');
+  const closeInspector = await start('inspector');
+  const before = runtimeRecords(runtimeDir);
+  assert.equal(before.length, 2);
+  const stopped = await stopRemoteWakeupSidecars({ dataDir: dir });
+  assert.equal(stopped.stopped.length, 1);
+  const after = runtimeRecords(runtimeDir);
+  assert.equal(after.length, 1);
+  const health = await fetch(`http://127.0.0.1:${after[0].port}/health`, { headers: { authorization: `Bearer ${after[0].token}` } });
+  assert.equal((await health.json()).mode, 'inspector');
+  await closeWakeup();
+  await closeInspector();
+});
+
+test('plugin install inspection recognizes the existing inspector Sidecar as wakeup-capable', async t => {
+  const { inspectRemoteExternalSetup, remoteExternalPaths } = await import('../lib/ssh-external-setup.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-plugin-sidecar-inspect-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const paths = remoteExternalPaths({ home: dir, dataDir: join(dir, 'data') });
+  mkdirSync(join(paths.pluginDir, 'lib'), { recursive: true });
+  mkdirSync(join(paths.pluginDir, 'skills', 'external-subagent'), { recursive: true });
+  mkdirSync(join(paths.pluginDir, 'sidecars', 'inspector'), { recursive: true });
+  writeFileSync(join(paths.pluginDir, 'package.json'), JSON.stringify({ name: 'agy-powertools', version: '1.0.0' }));
+  writeFileSync(join(paths.pluginDir, 'lib', 'external-agent.mjs'), 'export {};');
+  writeFileSync(join(paths.pluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+  writeFileSync(join(paths.pluginDir, 'skills', 'external-subagent', 'SKILL.md'), '---\nname: external-subagent\n---');
+  writeFileSync(join(paths.pluginDir, 'sidecars', 'inspector', 'sidecar.json'), '{}');
+  const result = inspectRemoteExternalSetup({ home: dir, dataDir: paths.dataDir });
+  assert.equal(result.installMode, 'plugin');
+  assert.equal(result.installed, true);
+  assert.equal(result.wakeupSidecarConfigured, true);
+  assert.equal(result.wakeupSidecarMissing, false);
+});

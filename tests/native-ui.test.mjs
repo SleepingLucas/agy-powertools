@@ -19997,7 +19997,7 @@ test('external.workers.steer Host RPC forwards sessionId/message/replyTo as the 
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-steer' };
           if (method === 'Runtime.evaluate') {
             const expression = String(params.expression || '');
-            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.41.0', isHub: true, sshKind: 'ssh', sshHost: 'test-host', title: 'Antigravity' } } };
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.41.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
             const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
             if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
           }
@@ -20561,4 +20561,705 @@ test('Issue #654: keepOverviewOpen skips auto-opening Overview in overlay/dropdo
   } finally {
     p.context.__agyPowertools?.dispose?.();
   }
+});
+
+test('ExternalSubagentsSection in SSH windows gates remote deployment behind consent and routes settings to remote host', async () => {
+  const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
+  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  let opts = { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'read-only', externalWorkerTarget: 'codex::gpt-6.3-astra', externalAllowModelOverride: false };
+  let isRemote = true;
+  let remoteInstalled = false;
+  let remoteSettingsState = { enabled: true, externalSubagents: false, externalWorkerTarget: '', externalPermission: 'read-only', externalAllowModelOverride: false };
+  const localChanges = [];
+  const remotePatches = [];
+  let installCalls = 0;
+  let uninstallCalls = 0;
+  const hookStore = new Map();
+  let curHooks = null;
+  let stateIdx = 0;
+  const React = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false) };
+    },
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in curHooks)) curHooks[i] = typeof init === 'function' ? init() : init;
+      const hooks = curHooks;
+      return [hooks[i], v => { hooks[i] = typeof v === 'function' ? v(hooks[i]) : v; }];
+    },
+    useMemo(fn) { return fn(); },
+    useRef(init) {
+      const i = stateIdx++;
+      if (!(i in curHooks)) curHooks[i] = { current: init };
+      return curHooks[i];
+    },
+    useEffect(fn, deps) {
+      const i = stateIdx++;
+      const prev = curHooks[i];
+      const changed = !prev || !deps || deps.length !== prev.length || deps.some((d, idx) => d !== prev[idx]);
+      if (changed) { curHooks[i] = deps ? [...deps] : null; fn(); }
+    },
+    useLayoutEffect() {},
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  const ctx = vm.createContext({
+    React,
+    Intl,
+    URL,
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: {
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      head: { append() {} },
+      body: {},
+      documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => '' } },
+      createTreeWalker: () => ({ nextNode: () => null }),
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    __agyToZhTw: toZhTw,
+    __agyDashboard: {
+      dateRange: () => ({ preset: 'weeklyQuota', start: 0, end: 1 }),
+      summarizeRequests: () => ({ requests: [], success: 0, errors: 0, tokens: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, cost: 0, priced: 0, points: [], models: [] }),
+      distributionModels: () => [],
+      subscriptionIdentity: () => ({ family: 'pro', style: 'pro', label: 'Pro' }),
+      annotateCacheAnomalies: () => new Map()
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Uy: props => ({ type: 'button', props, children: props.children || [] }),
+    Sy: 'tooltip',
+    dq: ({ name }) => ({ type: 'icon', props: { name }, children: [] }),
+    HC: ({ children }) => ({ type: 'popover', props: {}, children }),
+    IC: ({ children }) => ({ type: 'popover-trigger', props: {}, children }),
+    JC: props => ({ type: 'popover-content', props, children: props.children || [] }),
+    kT: ({ children }) => ({ type: 'select', props: {}, children }),
+    lT: ({ children }) => ({ type: 'select-trigger', props: {}, children }),
+    mT: ({ children }) => ({ type: 'select-menu', props: {}, children }),
+    nT: props => ({ type: 'select-item', props, children: props.children || [] }),
+    VP: props => ({ type: 'section', props, children: props.children || [] }),
+    TP: ({ children }) => ({ type: 'card', props: {}, children }),
+    UP: props => ({ type: 'row', props, children: [props.label, props.description, props.rightElement, props.extraContent] }),
+    XP: props => ({ type: 'switch', props, children: [] })
+  });
+  vm.runInContext(i18nCode, ctx);
+  vm.runInContext(panelsCode, ctx);
+  const panels = ctx.__agyPanels({
+    t: s => s,
+    options: () => opts,
+    revision: () => 1,
+    subscribe: () => () => {},
+    fxRate: () => 6.7,
+    capabilities: () => ({}),
+    settingsError: () => '',
+    customFontError: () => '',
+    customFontNotice: () => '',
+    fontInfo: () => ({}),
+    proxyStatus: () => null,
+    updateNotice: () => null,
+    macDirectLauncher: () => null,
+    isRemoteSsh: () => isRemote,
+    openManagementTab: () => {},
+    listExternalWorkers: async () => ({
+      ok: true,
+      codex: { available: remoteInstalled, models: [] },
+      providers: [],
+      localPluginVersion: '2.21.0-beta.8',
+      settings: remoteSettingsState,
+      remoteSetup: {
+        installed: remoteInstalled,
+        installMode: remoteInstalled ? 'standalone' : 'none',
+        runtimeVersion: remoteInstalled ? '2.21.0-beta.8' : '',
+        mcpConfigured: remoteInstalled,
+        hookConfigured: remoteInstalled,
+        wakeupSidecarConfigured: false,
+        dataDirConfigured: false,
+        skillConfigured: remoteInstalled,
+        settings: remoteSettingsState
+      }
+    }),
+    updateRemoteExternalSettings: async patch => {
+      remotePatches.push(patch);
+      remoteSettingsState = { ...remoteSettingsState, ...patch };
+      return { ok: true, settings: remoteSettingsState };
+    },
+    installRemoteExternalSubagents: async seed => {
+      installCalls += 1;
+      remoteInstalled = true;
+      remoteSettingsState = { ...remoteSettingsState, ...seed, externalSubagents: true };
+      return {
+        ok: true,
+        localPluginVersion: '2.21.0-beta.8',
+        setup: {
+          installed: true,
+          installMode: 'standalone',
+          runtimeVersion: '2.21.0-beta.8',
+          mcpConfigured: true,
+          hookConfigured: true,
+          skillConfigured: true,
+          settings: remoteSettingsState
+        }
+      };
+    },
+    uninstallRemoteExternalSubagents: async () => {
+      uninstallCalls += 1;
+      remoteInstalled = false;
+      remoteSettingsState = { ...remoteSettingsState, externalSubagents: false };
+      return { ok: true, setup: { installed: false, installMode: 'none', settings: remoteSettingsState } };
+    },
+    change: async patch => { localChanges.push(patch); opts = { ...opts, ...patch }; }
+  });
+  const renderTree = (node, path = 'root') => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map((child, idx) => renderTree(child, `${path}.${idx}`));
+    if (typeof node.type === 'function') {
+      const key = `${path}:${node.type.name || 'fn'}`;
+      if (!hookStore.has(key)) hookStore.set(key, []);
+      const prevHooks = curHooks, prevIdx = stateIdx;
+      curHooks = hookStore.get(key);
+      stateIdx = 0;
+      let out;
+      try { out = node.type({ ...node.props, children: node.children }); }
+      finally { curHooks = prevHooks; stateIdx = prevIdx; }
+      return renderTree(out, key);
+    }
+    return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map((child, idx) => renderTree(child, `${path}/${idx}`)) };
+  };
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const x of node) findAll(x, pred, out); return out; }
+    if (pred(node)) out.push(node);
+    findAll(node.children, pred, out);
+    return out;
+  };
+  const findById = (node, id) => findAll(node, n => n.props?.['data-testid'] === id)[0] || null;
+
+  let tree = renderTree(React.createElement(panels.Settings));
+  findById(tree, 'agy-settings-cat-beta').props.onClick();
+  tree = renderTree(React.createElement(panels.Settings));
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
+
+  // Uninstalled SSH host shows deploy entry and hides config rows until user consents
+  assert.ok(findById(tree, 'agy-setting-row-externalRemoteSetup'));
+  assert.equal(findById(tree, 'agy-setting-row-externalWorkerTarget'), null);
+  assert.equal(installCalls, 0);
+
+  // Clicking Deploy opens consent modal without deploying immediately
+  findById(tree, 'agy-setting-external-remote-install').props.onClick();
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.ok(findById(tree, 'agy-external-remote-consent-dialog'));
+  assert.match(JSON.stringify(tree), /agy-powertools-wakeup/);
+  assert.match(JSON.stringify(tree), /agy-powertools-data/);
+  assert.equal(installCalls, 0);
+
+  // Confirming deploys remote runtime and unlocks remote settings rows
+  findById(tree, 'agy-external-remote-consent-confirm').props.onClick();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.equal(installCalls, 1);
+  assert.ok(findById(tree, 'agy-setting-row-externalWorkerTarget'));
+  assert.ok(findById(tree, 'agy-setting-row-externalRemoteSync'), 'a missing wakeup Sidecar should offer remote sync');
+  assert.ok(findById(tree, 'agy-setting-row-externalPermission'));
+  assert.ok(findById(tree, 'agy-setting-row-externalAllowModelOverride'));
+  assert.ok(findById(tree, 'agy-setting-external-remote-uninstall'));
+
+  // Toggling override in SSH mode updates remote settings, not local settings
+  findById(tree, 'agy-setting-externalAllowModelOverride').props.onCheckedChange(true);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(JSON.parse(JSON.stringify(remotePatches)), [{ externalAllowModelOverride: true }]);
+  assert.equal(localChanges.length, 0);
+
+  // Re-enabling after reopening Settings (before remoteSetup finishes loading) must still sync externalSubagents:true to remote
+  let toggleOpts = { enabled: true, language: 'zh-CN', externalSubagents: false, externalPermission: 'read-only' };
+  const toggleLocalChanges = [];
+  const toggleRemoteCalls = [];
+  let toggleRemoteSettings = { enabled: true, externalSubagents: false, externalPermission: 'read-only' };
+  const toggleHookStore = new Map();
+  let tCurHooks = null, tStateIdx = 0;
+  const toggleReact = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false) };
+    },
+    useState(init) {
+      const i = tStateIdx++;
+      if (!(i in tCurHooks)) tCurHooks[i] = typeof init === 'function' ? init() : init;
+      const hooks = tCurHooks;
+      return [hooks[i], v => { hooks[i] = typeof v === 'function' ? v(hooks[i]) : v; }];
+    },
+    useMemo(fn) { return fn(); },
+    useRef(init) {
+      const i = tStateIdx++;
+      if (!(i in tCurHooks)) tCurHooks[i] = { current: init };
+      return tCurHooks[i];
+    },
+    useEffect(fn, deps) {
+      const i = tStateIdx++;
+      const prev = tCurHooks[i];
+      const changed = !prev || !deps || deps.length !== prev.length || deps.some((d, idx) => d !== prev[idx]);
+      if (changed) { tCurHooks[i] = deps ? [...deps] : null; fn(); }
+    },
+    useLayoutEffect() {},
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  const toggleCtx = vm.createContext({
+    React: toggleReact,
+    Intl,
+    URL,
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: {
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      head: { append() {} },
+      body: {},
+      documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => '' } },
+      createTreeWalker: () => ({ nextNode: () => null }),
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    __agyToZhTw: toZhTw,
+    __agyDashboard: {
+      dateRange: () => ({ preset: 'weeklyQuota', start: 0, end: 1 }),
+      summarizeRequests: () => ({ requests: [], success: 0, errors: 0, tokens: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, cost: 0, priced: 0, points: [], models: [] }),
+      distributionModels: () => [],
+      subscriptionIdentity: () => ({ family: 'pro', style: 'pro', label: 'Pro' }),
+      annotateCacheAnomalies: () => new Map()
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Uy: props => ({ type: 'button', props, children: props.children || [] }),
+    Sy: 'tooltip',
+    dq: ({ name }) => ({ type: 'icon', props: { name }, children: [] }),
+    HC: ({ children }) => ({ type: 'popover', props: {}, children }),
+    IC: ({ children }) => ({ type: 'popover-trigger', props: {}, children }),
+    JC: props => ({ type: 'popover-content', props, children: props.children || [] }),
+    kT: ({ children }) => ({ type: 'select', props: {}, children }),
+    lT: ({ children }) => ({ type: 'select-trigger', props: {}, children }),
+    mT: ({ children }) => ({ type: 'select-menu', props: {}, children }),
+    nT: props => ({ type: 'select-item', props, children: props.children || [] }),
+    VP: props => ({ type: 'section', props, children: props.children || [] }),
+    TP: ({ children }) => ({ type: 'card', props: {}, children }),
+    UP: props => ({ type: 'row', props, children: [props.label, props.description, props.rightElement, props.extraContent] }),
+    XP: props => ({ type: 'switch', props, children: [] })
+  });
+  vm.runInContext(i18nCode, toggleCtx);
+  vm.runInContext(panelsCode, toggleCtx);
+  let resolveSlowCatalog = null;
+  const togglePanels = toggleCtx.__agyPanels({
+    t: s => s,
+    options: () => toggleOpts,
+    revision: () => 1,
+    subscribe: () => () => {},
+    fxRate: () => 6.7,
+    capabilities: () => ({}),
+    settingsError: () => '',
+    customFontError: () => '',
+    customFontNotice: () => '',
+    fontInfo: () => ({}),
+    proxyStatus: () => null,
+    updateNotice: () => null,
+    macDirectLauncher: () => null,
+    isRemoteSsh: () => true,
+    openManagementTab: () => {},
+    listExternalWorkers: () => new Promise(r => { resolveSlowCatalog = r; }),
+    updateRemoteExternalSettings: async (patch, patchOpts) => {
+      toggleRemoteCalls.push({ patch, patchOpts });
+      toggleRemoteSettings = { ...toggleRemoteSettings, ...patch };
+      return {
+        ok: true,
+        settings: toggleRemoteSettings,
+        remoteSetup: { installed: true, installMode: 'standalone', runtimeVersion: '2.21.0-beta.8', mcpConfigured: true, hookConfigured: true, skillConfigured: true, settings: toggleRemoteSettings }
+      };
+    },
+    change: async patch => { toggleLocalChanges.push(patch); toggleOpts = { ...toggleOpts, ...patch }; }
+  });
+  const renderToggleTree = (node, path = 'root') => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map((child, idx) => renderToggleTree(child, `${path}.${idx}`));
+    if (typeof node.type === 'function') {
+      const key = `${path}:${node.type.name || 'fn'}`;
+      if (!toggleHookStore.has(key)) toggleHookStore.set(key, []);
+      const prevHooks = tCurHooks, prevIdx = tStateIdx;
+      tCurHooks = toggleHookStore.get(key);
+      tStateIdx = 0;
+      let out;
+      try { out = node.type({ ...node.props, children: node.children }); }
+      finally { tCurHooks = prevHooks; tStateIdx = prevIdx; }
+      return renderToggleTree(out, key);
+    }
+    return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map((child, idx) => renderToggleTree(child, `${path}/${idx}`)) };
+  };
+  let toggleTree = renderToggleTree(toggleReact.createElement(togglePanels.Settings));
+  findById(toggleTree, 'agy-settings-cat-beta').props.onClick();
+  toggleTree = renderToggleTree(toggleReact.createElement(togglePanels.Settings));
+  // Click enable while remoteSetup is still null (before fetchCatalog has run)
+  findById(toggleTree, 'agy-setting-externalSubagents').props.onCheckedChange(true);
+  await new Promise(r => setImmediate(r));
+  toggleTree = renderToggleTree(toggleReact.createElement(togglePanels.Settings));
+  assert.equal(toggleRemoteCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(toggleRemoteCalls[0])), { patch: { externalSubagents: true }, patchOpts: { onlyIfInstalled: true } });
+  // Stale catalog response carrying externalSubagents:false (e.g. raced before remote write) must be reflected cleanly if settled after patch
+  resolveSlowCatalog?.({
+    ok: true,
+    codex: { available: true, models: [] },
+    providers: [],
+    settings: { ...toggleRemoteSettings },
+    remoteSetup: { installed: true, installMode: 'standalone', runtimeVersion: '2.21.0-beta.8', mcpConfigured: true, hookConfigured: true, skillConfigured: true, settings: { ...toggleRemoteSettings } }
+  });
+  await new Promise(r => setImmediate(r));
+  toggleTree = renderToggleTree(toggleReact.createElement(togglePanels.Settings));
+  assert.equal(findById(toggleTree, 'agy-setting-row-externalRemoteDisabled'), null);
+  togglePanels.dispose();
+
+  // Local mode keeps normal settings without remote deploy/remove controls
+  isRemote = false;
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.equal(findById(tree, 'agy-setting-row-externalRemoteSetup'), null);
+  assert.equal(findById(tree, 'agy-setting-external-remote-uninstall'), null);
+  assert.equal(uninstallCalls, 0);
+});
+
+test('SubagentWorkspaceView in SSH mode renders docked detail and uses remote configuredPermission ceiling', async () => {
+  const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
+  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const opts = { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'read-only' };
+  const sentMessages = [];
+  const hookStore = new Map();
+  let curHooks = null;
+  let stateIdx = 0;
+  const React = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false) };
+    },
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in curHooks)) curHooks[i] = typeof init === 'function' ? init() : init;
+      const hooks = curHooks;
+      return [hooks[i], v => { hooks[i] = typeof v === 'function' ? v(hooks[i]) : v; }];
+    },
+    useMemo(fn) { return fn(); },
+    useRef(init) {
+      const i = stateIdx++;
+      if (!(i in curHooks)) curHooks[i] = { current: init };
+      return curHooks[i];
+    },
+    useEffect(fn, deps) {
+      const i = stateIdx++;
+      const prev = curHooks[i];
+      const changed = !prev || !deps || deps.length !== prev.length || deps.some((d, idx) => d !== prev[idx]);
+      if (changed) { curHooks[i] = deps ? [...deps] : null; fn(); }
+    },
+    useLayoutEffect() {},
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  const ctx = vm.createContext({
+    React,
+    Intl,
+    URL,
+    window: { addEventListener() {}, removeEventListener() {}, innerWidth: 1200, innerHeight: 800 },
+    document: {
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      head: { append() {} },
+      body: {},
+      documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => '' } },
+      addEventListener() {},
+      removeEventListener() {},
+      createTreeWalker: () => ({ nextNode: () => null }),
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    __agyToZhTw: toZhTw,
+    __agyDashboard: {
+      dateRange: () => ({ preset: 'weeklyQuota', start: 0, end: 1 }),
+      summarizeRequests: () => ({ requests: [], success: 0, errors: 0, tokens: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, cost: 0, priced: 0, points: [], models: [] }),
+      distributionModels: () => [],
+      subscriptionIdentity: () => ({ family: 'pro', style: 'pro', label: 'Pro' }),
+      annotateCacheAnomalies: () => new Map()
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Uy: props => ({ type: 'button', props, children: props.children || [] }),
+    Sy: 'tooltip',
+    dq: ({ name }) => ({ type: 'icon', props: { name }, children: [] }),
+    HC: ({ children }) => ({ type: 'popover', props: {}, children }),
+    IC: ({ children }) => ({ type: 'popover-trigger', props: {}, children }),
+    JC: props => ({ type: 'popover-content', props, children: props.children || [] }),
+    kT: ({ children }) => ({ type: 'select', props: {}, children }),
+    lT: ({ children }) => ({ type: 'select-trigger', props: {}, children }),
+    mT: ({ children }) => ({ type: 'select-menu', props: {}, children }),
+    nT: props => ({ type: 'select-item', props, children: props.children || [] }),
+    VP: props => ({ type: 'section', props, children: props.children || [] }),
+    TP: ({ children }) => ({ type: 'card', props: {}, children }),
+    UP: props => ({ type: 'row', props, children: [props.label, props.description, props.rightElement, props.extraContent] }),
+    XP: props => ({ type: 'switch', props, children: [] })
+  });
+  vm.runInContext(i18nCode, ctx);
+  vm.runInContext(panelsCode, ctx);
+  const workerSummary = {
+    sessionId: 'codex_ssh_1',
+    parentConversationId: 'conv-ssh-1',
+    backend: 'codex',
+    model: 'gpt-6.2-sol',
+    role: 'Codex Test Worker',
+    status: 'completed',
+    permission: 'read-only',
+    updatedAt: Date.now()
+  };
+  const workerDetail = {
+    ...workerSummary,
+    turns: [{ id: 'turn-1', prompt: 'hello remote', finalText: 'remote ok', steps: [] }]
+  };
+  const panels = ctx.__agyPanels({
+    t: s => s,
+    options: () => opts,
+    revision: () => 1,
+    subscribe: () => () => {},
+    fxRate: () => 6.7,
+    capabilities: () => ({}),
+    isRemoteSsh: () => true,
+    currentConversationId: () => 'conv-ssh-1',
+    externalWorkers: () => ({ active: [], recent: [workerSummary], configuredPermission: 'full-access' }),
+    getExternalWorkerStatus: async () => ({
+      ok: true,
+      active: [],
+      recent: [workerSummary],
+      totalActiveCount: 0,
+      totalRecentCount: 1,
+      configuredPermission: 'full-access'
+    }),
+    getExternalWorkerDetail: async () => ({ ok: true, session: workerDetail }),
+    sendExternalWorkerMessage: async (sessionId, prompt, permission) => {
+      sentMessages.push({ sessionId, prompt, permission });
+      return { ok: true, started: true, sessionId };
+    }
+  });
+  const renderTree = (node, path = 'root') => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map((child, idx) => renderTree(child, `${path}.${idx}`));
+    if (typeof node.type === 'function') {
+      const key = `${path}:${node.type.name || 'fn'}`;
+      if (!hookStore.has(key)) hookStore.set(key, []);
+      const prevHooks = curHooks, prevIdx = stateIdx;
+      curHooks = hookStore.get(key);
+      stateIdx = 0;
+      let out;
+      try { out = node.type({ ...node.props, children: node.children }); }
+      finally { curHooks = prevHooks; stateIdx = prevIdx; }
+      return renderTree(out, key);
+    }
+    return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map((child, idx) => renderTree(child, `${path}/${idx}`)) };
+  };
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const x of node) findAll(x, pred, out); return out; }
+    if (pred(node)) out.push(node);
+    findAll(node.children, pred, out);
+    return out;
+  };
+  const findById = (node, id) => findAll(node, n => n.props?.['data-testid'] === id)[0] || null;
+
+  let tree = renderTree(React.createElement(panels.SubagentWorkspaceView, {
+    mode: 'docked',
+    initialSessionId: 'codex_ssh_1',
+    conversationId: 'conv-ssh-1'
+  }));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.SubagentWorkspaceView, {
+    mode: 'docked',
+    initialSessionId: 'codex_ssh_1',
+    conversationId: 'conv-ssh-1'
+  }));
+
+  assert.ok(findById(tree, 'agy-subagent-workspace'));
+  assert.ok(findById(tree, 'agy-subws-turn-0'));
+  const fullAccessOption = findById(tree, 'agy-subws-perm-option-full-access');
+  assert.ok(fullAccessOption);
+  assert.equal(fullAccessOption.props.disabled, false, 'remote configuredPermission=full-access must override local read-only ceiling');
+
+  fullAccessOption.props.onClick();
+  tree = renderTree(React.createElement(panels.SubagentWorkspaceView, {
+    mode: 'docked',
+    initialSessionId: 'codex_ssh_1',
+    conversationId: 'conv-ssh-1'
+  }));
+  const input = findById(tree, 'agy-ext-subagent-input');
+  assert.ok(input);
+  input.props.onChange({ target: { value: 'follow up check', style: {} } });
+  tree = renderTree(React.createElement(panels.SubagentWorkspaceView, {
+    mode: 'docked',
+    initialSessionId: 'codex_ssh_1',
+    conversationId: 'conv-ssh-1'
+  }));
+  await findById(tree, 'agy-ext-subagent-send').props.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+    { sessionId: 'codex_ssh_1', prompt: 'follow up check', permission: 'full-access' }
+  ]);
+  panels.dispose();
+});
+
+test('SubagentWorkspaceView in SSH mode never leaks local full-access ceiling when remote configuredPermission is missing', async () => {
+  const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
+  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const opts = { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'full-access' };
+  const hookStore = new Map();
+  let curHooks = null;
+  let stateIdx = 0;
+  const React = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false) };
+    },
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in curHooks)) curHooks[i] = typeof init === 'function' ? init() : init;
+      const hooks = curHooks;
+      return [hooks[i], v => { hooks[i] = typeof v === 'function' ? v(hooks[i]) : v; }];
+    },
+    useMemo(fn) { return fn(); },
+    useRef(init) {
+      const i = stateIdx++;
+      if (!(i in curHooks)) curHooks[i] = { current: init };
+      return curHooks[i];
+    },
+    useEffect(fn, deps) {
+      const i = stateIdx++;
+      const prev = curHooks[i];
+      const changed = !prev || !deps || deps.length !== prev.length || deps.some((d, idx) => d !== prev[idx]);
+      if (changed) { curHooks[i] = deps ? [...deps] : null; fn(); }
+    },
+    useLayoutEffect() {},
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  const ctx = vm.createContext({
+    React,
+    Intl,
+    URL,
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: {
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      head: { append() {} },
+      body: {},
+      documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => '' } },
+      createTreeWalker: () => ({ nextNode: () => null }),
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    __agyToZhTw: toZhTw,
+    __agyDashboard: {
+      dateRange: () => ({ preset: 'weeklyQuota', start: 0, end: 1 }),
+      summarizeRequests: () => ({ requests: [], success: 0, errors: 0, tokens: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, cost: 0, priced: 0, points: [], models: [] }),
+      distributionModels: () => [],
+      subscriptionIdentity: () => ({ family: 'pro', style: 'pro', label: 'Pro' }),
+      annotateCacheAnomalies: () => new Map()
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Uy: props => ({ type: 'button', props, children: props.children || [] }),
+    Sy: 'tooltip',
+    dq: ({ name }) => ({ type: 'icon', props: { name }, children: [] }),
+    HC: ({ children }) => ({ type: 'popover', props: {}, children }),
+    IC: ({ children }) => ({ type: 'popover-trigger', props: {}, children }),
+    JC: props => ({ type: 'popover-content', props, children: props.children || [] }),
+    kT: ({ children }) => ({ type: 'select', props: {}, children }),
+    lT: ({ children }) => ({ type: 'select-trigger', props: {}, children }),
+    mT: ({ children }) => ({ type: 'select-menu', props: {}, children }),
+    nT: props => ({ type: 'select-item', props, children: props.children || [] }),
+    VP: props => ({ type: 'section', props, children: props.children || [] }),
+    TP: ({ children }) => ({ type: 'card', props: {}, children }),
+    UP: props => ({ type: 'row', props, children: [props.label, props.description, props.rightElement, props.extraContent] }),
+    XP: props => ({ type: 'switch', props, children: [] })
+  });
+  vm.runInContext(i18nCode, ctx);
+  vm.runInContext(panelsCode, ctx);
+  const workerSummary = {
+    sessionId: 'codex_ssh_iso',
+    parentConversationId: 'conv-ssh-iso',
+    backend: 'codex',
+    model: 'gpt-6.2-sol',
+    role: 'Codex Iso Worker',
+    status: 'completed',
+    permission: 'read-only',
+    updatedAt: Date.now()
+  };
+  const panels = ctx.__agyPanels({
+    t: s => s,
+    options: () => opts,
+    revision: () => 1,
+    subscribe: () => () => {},
+    fxRate: () => 6.7,
+    capabilities: () => ({}),
+    isRemoteSsh: () => true,
+    currentConversationId: () => 'conv-ssh-iso',
+    externalWorkers: () => ({ active: [], recent: [workerSummary] }),
+    getExternalWorkerStatus: async () => ({
+      ok: true,
+      active: [],
+      recent: [workerSummary],
+      totalActiveCount: 0,
+      totalRecentCount: 1
+    }),
+    getExternalWorkerDetail: async () => ({ ok: true, session: { ...workerSummary, turns: [] } })
+  });
+  const renderTree = (node, path = 'root') => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map((child, idx) => renderTree(child, `${path}.${idx}`));
+    if (typeof node.type === 'function') {
+      const key = `${path}:${node.type.name || 'fn'}`;
+      if (!hookStore.has(key)) hookStore.set(key, []);
+      const prevHooks = curHooks, prevIdx = stateIdx;
+      curHooks = hookStore.get(key);
+      stateIdx = 0;
+      let out;
+      try { out = node.type({ ...node.props, children: node.children }); }
+      finally { curHooks = prevHooks; stateIdx = prevIdx; }
+      return renderTree(out, key);
+    }
+    return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map((child, idx) => renderTree(child, `${path}/${idx}`)) };
+  };
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const x of node) findAll(x, pred, out); return out; }
+    if (pred(node)) out.push(node);
+    findAll(node.children, pred, out);
+    return out;
+  };
+  const findById = (node, id) => findAll(node, n => n.props?.['data-testid'] === id)[0] || null;
+
+  let tree = renderTree(React.createElement(panels.SubagentWorkspaceView, {
+    mode: 'docked',
+    initialSessionId: 'codex_ssh_iso',
+    conversationId: 'conv-ssh-iso'
+  }));
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.SubagentWorkspaceView, {
+    mode: 'docked',
+    initialSessionId: 'codex_ssh_iso',
+    conversationId: 'conv-ssh-iso'
+  }));
+  assert.equal(findById(tree, 'agy-subws-perm-option-workspace-write').props.disabled, true);
+  assert.equal(findById(tree, 'agy-subws-perm-option-full-access').props.disabled, true);
+  panels.dispose();
 });

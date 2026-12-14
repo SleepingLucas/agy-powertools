@@ -36,6 +36,7 @@ import {
   parseExternalTarget,
   readActiveConversationContext,
   readExternalSubagentSettings,
+  resolveEffectiveAppDataDir,
   resolveEffectivePermission,
   resolveParentConversationId,
   resolveSafeWorkspacePath,
@@ -59,6 +60,16 @@ function makeTempDir(prefix = 'agy-ext-test-') {
     clean: () => rmSync(dir, { recursive: true, force: true })
   };
 }
+
+test('standalone SSH data directory resolves Antigravity app data when app data env is absent', () => {
+  const home = '/tmp/agy-remote-home';
+  assert.equal(resolveEffectiveAppDataDir({
+    dataDir: join(home, '.local', 'share', 'agy-powertools-data'),
+    home,
+    env: {},
+    appDataDir: ''
+  }), join(home, '.gemini', 'antigravity'));
+});
 
 // Small decodable image fixtures.
 const PNG_FIXTURE = Buffer.from(

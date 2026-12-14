@@ -478,6 +478,12 @@ test('mid-flight steering module ships in release archives and is enforced as re
   assert.throws(() => validatePackage(withoutSteering), /lib\/external-steering\.mjs/);
 });
 
+test('remote wakeup Sidecar entrypoint ships in release archives and is required', () => {
+  const path = 'scripts/external-wakeup-sidecar.mjs';
+  assert.ok(bundle.files.some(file => file.path === path));
+  assert.throws(() => validatePackage({ ...bundle, files: bundle.files.filter(file => file.path !== path) }), /scripts\/external-wakeup-sidecar\.mjs/);
+});
+
 test('WebDAV runtime and locale modules are required in release archives', () => {
   const required = [
     'lib/locales/webdav.mjs',

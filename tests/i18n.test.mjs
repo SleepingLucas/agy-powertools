@@ -4616,7 +4616,11 @@ test('live mid-flight steering strings localize cleanly across all 13 languages 
     ['等待回复', 'Waiting for reply'],
     ['发送中…', 'Sending…'],
     ['回复已发送', 'Reply sent'],
-    ['发送失败', 'Failed to send message']
+    ['发送失败', 'Failed to send message'],
+    ['需先在远端主机部署 MCP、Hook、Skill 与唤醒 Sidecar。', 'Deploy MCP, hook, skill, and the wakeup sidecar on the remote host first.'],
+    ['~/.gemini/config/plugins/agy-powertools-wakeup/（轻量无界面唤醒 Sidecar）', '~/.gemini/config/plugins/agy-powertools-wakeup/ (lightweight headless wakeup sidecar)'],
+    ['将移除远端运行时、技能目录与唤醒 Sidecar 插件，并从 mcp_config.json 和 hooks.json 中清理 Powertools 条目，不影响其他配置与历史会话。', 'Removes the remote runtime, skill directory, and wakeup sidecar plugin, then removes Powertools entries from mcp_config.json and hooks.json without affecting other configs or history.'],
+    ['~/.local/share/agy-powertools-data/（保存远端设置与子智能体历史）', '~/.local/share/agy-powertools-data/ (stores remote settings and external worker history)']
   ];
 
   // Each string must exist as a genuine text() pair in the panels source.
