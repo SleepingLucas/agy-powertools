@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -1049,7 +1049,7 @@ test('applyStandaloneOAuthEnvelope recovers cleanly from abrupt mid-commit, clea
   assert.deepEqual(readdirSync(c4ScopeDir), ['scope']);
 });
 
-test('recoverStandaloneOAuthCommit rejects scope collisions with unified token and flag paths', async t => {
+test('recoverStandaloneOAuthCommit validates all slot journal paths and resumes interrupted recovery', async t => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ssh-recovery-path-collision-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const modUrl = pathToFileURL(join(process.cwd(), 'lib', 'ssh-account.mjs')).href;
@@ -1078,6 +1078,60 @@ test('recoverStandaloneOAuthCommit rejects scope collisions with unified token a
     assert.equal(child.status, 137, child.stderr);
     return { home, paths };
   }
+
+  const { home, paths } = await createInterruptedJournal('tampered');
+  const journalPath = join(home, '.gemini', '.jetski-standalone-oauth-token.agy-switch-journal.json');
+  const original = readFileSync(journalPath, 'utf8');
+  const victim = join(root, '.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.tmp');
+  writeFileSync(victim, 'untouched');
+  const recover = () => recoverStandaloneOAuthCommit({ home, env: {} });
+  const { tempFiles, slotTransaction: { snapshots }, scopePath } = JSON.parse(original);
+  const backup = snapshots[0].backupPath;
+  const before = readFileSync(backup);
+  const mutations = [
+    j => { delete j.slotTransaction; },
+    j => { j.slotTransaction = null; },
+    j => { j.slotTransaction.snapshots = {}; },
+    j => { j.slotTransaction.snapshots.pop(); },
+    j => { j.slotTransaction.snapshots.push({ path: victim, existed: false, backupPath: '' }); },
+    j => { j.slotTransaction.snapshots[0].path = paths.unified; },
+    j => { j.slotTransaction.snapshots[0].path = victim; },
+    j => { j.slotTransaction.snapshots[1].path = victim; },
+    j => { j.slotTransaction.snapshots[0].backupPath = victim; },
+    j => { j.slotTransaction.snapshots[0].hash = '0'.repeat(64); },
+    j => { j.slotTransaction.targetTokenPath = victim; },
+    j => { j.slotTransaction.flagPath = victim; },
+    j => { j.tempFiles.stagedScope = victim; },
+    j => { j.tempFiles.stagedToken = backup; },
+    j => { j.tempFiles.stagedToken = `${home}/.gemini/../.gemini/.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.tmp`; },
+    j => { j.phase = 'staging'; j.tempFiles.stagedFlag = victim; }
+  ];
+  const link = join(home, '.gemini', '.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.tmp');
+  try {
+    symlinkSync(victim, link, 'file');
+    mutations.push(j => { j.slotTransaction.snapshots[0].backupPath = link; });
+  } catch (error) { if (error.code !== 'EPERM') throw error; }
+  for (const mutate of mutations) {
+    const journal = JSON.parse(original);
+    mutate(journal);
+    writeFileSync(journalPath, JSON.stringify(journal));
+    assert.equal((await recover()).ok, false, String(mutate));
+    assert.equal(readFileSync(victim, 'utf8'), 'untouched');
+    assert.equal(readFileSync(scopePath, 'utf8'), 'new-scope');
+    assert.equal(existsSync(paths.flag), true);
+    assert.equal(existsSync(paths.legacy), false);
+    assert.deepEqual(readFileSync(backup), before);
+    assert.equal(existsSync(tempFiles.stagedToken), true);
+    assert.equal(existsSync(journalPath), true);
+  }
+  writeFileSync(journalPath, original);
+  // Simulate a crash after a backup was consumed, before journal cleanup.
+  renameSync(backup, paths.legacy);
+  assert.equal((await recover()).action, 'rolled-back');
+  assert.deepEqual(readFileSync(paths.legacy), before);
+  assert.equal(existsSync(paths.flag), false);
+  assert.equal(existsSync(scopePath), false);
+  assert.equal((await recover()).action, 'none');
 
   const unifiedCollision = await createInterruptedJournal('unified-token');
   const tokenCollision = await recoverStandaloneOAuthCommit({

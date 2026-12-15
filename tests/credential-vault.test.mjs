@@ -104,8 +104,9 @@ test('macOS and Linux credential vaults use stdin pipes for secrets and never pa
   });
   assert.equal(linuxVault.hasSaved('acct-lin'), true);
   assert.equal(linuxVault.restoreToActive('acct-lin').ok, true);
-  assert.equal(linuxCalls[2].args.includes('linux-token'), false);
-  assert.equal(linuxCalls[2].inputText, 'linux-token');
+  const storeCall = linuxCalls.find(call => call.args[0] === 'store');
+  assert.equal(storeCall.args.includes('linux-token'), false);
+  assert.equal(storeCall.inputText, 'linux-token');
 });
 
 test('Linux Secret Service selects and transitions between the legacy and unified keyring slots', t => {
@@ -130,8 +131,8 @@ test('Linux Secret Service selects and transitions between the legacy and unifie
         return { status: 0, stdout: Buffer.alloc(0) };
       }
       if (args[0] === 'clear') {
-        store.delete(key(values.get('service'), values.get('username')));
-        return { status: 0, stdout: Buffer.alloc(0) };
+        const removed = store.delete(key(values.get('service'), values.get('username')));
+        return { status: removed ? 0 : 1, stdout: Buffer.alloc(0) };
       }
       if (args[0] === 'store') return { status: 0, stdout: Buffer.alloc(0) };
       return { status: 0, stdout: Buffer.alloc(0) };
@@ -154,14 +155,83 @@ test('Linux Secret Service selects and transitions between the legacy and unifie
   if (process.platform !== 'win32') assert.equal(statSync(sessionFlag).mode & 0o777, 0o600);
   assert.equal(statSync(sessionFlag).size, 0);
 
+  assert.equal(vault.restoreToActive('acct-unified').ok, true);
   store.set(key('agy-powertools-account', 'acct-legacy'), legacyToken);
   const restoredLegacy = vault.restoreToActive('acct-legacy', { expectedEmail: 'legacy@example.com' });
   assert.equal(restoredLegacy.ok, true);
+  assert.equal(vault.restoreToActive('acct-legacy').ok, true);
   assert.equal(vault.inspectActive().email, 'legacy@example.com');
   assert.equal(store.get(key('gemini', ACTIVE_USERNAME)), legacyToken);
   assert.equal(store.has(key('gemini', UNIFIED_ACTIVE_USERNAME)), false);
   assert.equal(existsSync(sessionFlag), false);
   assert.equal(accountTarget.endsWith('acct-unified'), true);
+});
+
+test('desktop flag failure restores the destination and leaves the old active slot intact', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-flag-rollback-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const token = JSON.stringify({ unified: true, id_token_email: 'new@example.com' });
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    let current = 'prior';
+    const writes = [];
+    const vault = createCredentialVault({
+      platform, home, env: {}, wsl: false,
+      writeSecure() { throw new Error('injected flag failure'); },
+      runSpawn(command, args, opts) {
+        if (platform === 'win32') {
+          const op = opts.env.AGY_CRED_OP;
+          if (op === 'inspect') return { status: 0, stdout: '{"ok":true,"exists":true,"unified":true}' };
+          if (op === 'read') return { status: 0, stdout: JSON.stringify({ ok: true, exists: true, data: Buffer.from(current).toString('base64') }) };
+          if (op === 'copy') current = token;
+          else if (op === 'write') current = Buffer.from(opts.input, 'base64').toString();
+          else assert.fail(op);
+        } else if (platform === 'darwin') {
+          if (command.endsWith('osascript')) return { status: 0, stdout: Buffer.from(token).toString('base64') };
+          if (args.includes('-w')) return { status: 0, stdout: Buffer.from(current) };
+          assert.equal(args[0], '-i');
+          current = Buffer.from(String(opts.input).match(/ -X '?([a-f0-9]+)/i)[1], 'hex').toString();
+        } else {
+          if (args[0] === 'lookup') return { status: 0, stdout: Buffer.from(args.includes('gemini') ? current : token) };
+          assert.equal(args[0], 'store');
+          current = Buffer.from(opts.input).toString();
+        }
+        writes.push(current);
+        return { status: 0, stdout: '{"ok":true}' };
+      }
+    });
+    const result = vault.restoreToActive('new');
+    assert.equal(result.rolledBack, true, platform);
+    assert.deepEqual(writes, [token, 'prior']);
+    assert.equal(existsSync(join(home, '.gemini', 'antigravity-unified-session')), false);
+  }
+});
+
+test('Linux reports committed credentials on stale slot cleanup failure and protects nonempty flags', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-clear-failure-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const flag = join(home, '.gemini', 'antigravity-unified-session');
+  let writes = 0;
+  for (const failure of [{ status: 1 }, { status: 1, stderr: 'locked' }, { status: 1, stderr: 'D-Bus unavailable' },
+    { status: 1, stderr: 'permission denied' }, { status: 1, error: new Error('spawn') }, { status: null, signal: 'SIGTERM' }]) {
+    const vault = createCredentialVault({ platform: 'linux', home, env: {}, wsl: false,
+      runSpawn(_, args) {
+        if (args[0] === 'lookup') return { status: 0, stdout: Buffer.from('{"unified":true}') };
+        if (args[0] === 'store') { writes++; return { status: 0 }; }
+        return failure;
+      }
+    });
+    const result = vault.restoreToActive('new');
+    assert.equal(result.ok, false);
+    assert.equal(result.committed, true);
+    assert.equal(result.cleanupFailed, true);
+    assert.equal(statSync(flag).size, 0);
+    writeFileSync(flag, 'protected');
+    const before = writes;
+    assert.equal(vault.restoreToActive('new').ok, false);
+    assert.equal(writes, before);
+    assert.equal(readFileSync(flag, 'utf8'), 'protected');
+    rmSync(flag);
+  }
 });
 
 test('Windows Credential Manager selects and transitions between the legacy and unified Antigravity targets', async t => {
@@ -176,6 +246,7 @@ test('Windows Credential Manager selects and transitions between the legacy and 
     runSpawn(_command, args, options) {
       renderedPowerShell = args.at(-1);
       const { AGY_CRED_OP: op, AGY_CRED_SRC: src, AGY_CRED_DST: dst } = options.env;
+      if (op === 'read') return { status: 0, stdout: JSON.stringify({ ok: true, exists: store.has(src), data: store.get(src) }) };
       const unifiedFor = target => {
         const secret = store.get(target);
         if (!secret) return false;
@@ -320,6 +391,7 @@ test('credential vault extracts id_token_email and blocks mismatched writes acro
     env: { AGY_CRED_EXPECTED_EMAIL: 'stale@example.com' },
     runSpawn(_cmd, _args, opts) {
       winEnvs.push(opts.env);
+      if (opts.env.AGY_CRED_OP === 'read') return { status: 0, stdout: '{"ok":true,"exists":false}' };
       if (opts.env.AGY_CRED_OP === 'inspect') {
         return { status: 0, stdout: '{"ok":true,"exists":true,"bytes":128,"hash":"AABBCCDDEEFF","email":"alpha@example.com"}\n', stderr: '' };
       }
@@ -540,6 +612,7 @@ test('PR #102: credential vault fails closed on unextractable email, invalid exp
     platform: 'win32',
     runSpawn(_cmd, _args, opts) {
       winEnvs.push(opts.env);
+      if (opts.env.AGY_CRED_OP === 'read') return { status: 0, stdout: '{"ok":true,"exists":false}' };
       if (opts.env.AGY_CRED_OP === 'inspect') {
         return { status: 0, stdout: '{"ok":true,"exists":true,"hash":"AABBCCDDEEFF","unified":false}\n', stderr: '' };
       }
