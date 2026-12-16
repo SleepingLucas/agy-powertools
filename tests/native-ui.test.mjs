@@ -16692,7 +16692,7 @@ test('Issue #282 Conversation context menu Markdown export modal: menu entry, op
         retitleRequests.push(req.conversationId);
         p.context.__agyPowertoolsReceive(req.id, { ok: true, title: 'Updated title' });
       } else if (req.method === 'session.conversationPath') {
-        p.context.__agyPowertoolsReceive(req.id, { ok: true, path: '/home/test/brain/conv-282/transcript.jsonl' });
+        p.context.__agyPowertoolsReceive(req.id, { ok: true, path: '/fixtures/test/brain/conv-282/transcript.jsonl' });
       } else if (req.method === 'session.exportMarkdown') {
         exportRequests.push(req);
         if (exportReplyMode === 'empty') {
@@ -16766,7 +16766,7 @@ test('Issue #282 Conversation context menu Markdown export modal: menu entry, op
   assert.equal(pathItem.label, '复制对话路径');
   assert.equal(pathItem.testId, 'agy-copy-conversation-path-menu-item');
   await pathItem.onClick();
-  assert.equal(clipboardWrites.shift(), '/home/test/brain/conv-282/transcript.jsonl');
+  assert.equal(clipboardWrites.shift(), '/fixtures/test/brain/conv-282/transcript.jsonl');
   const exportItem = menuItems.find(item => item.id === 'agy-native-export-md');
   assert.equal(exportItem.label, '导出 Markdown');
   assert.equal(exportItem.testId, 'agy-export-markdown-menu-item');
@@ -19751,7 +19751,7 @@ test('fileRevealClickModifier intercepts matching modifier+click on chat file li
   const toasts = [];
   let env = null;
   let treeEntryReturn = null;
-  let revealUriReply = req => ({ ok: true, path: '/Users/dev/demo.txt', uri: req.uri.split('#')[0] });
+  let revealUriReply = req => ({ ok: true, path: '/fixtures/dev/demo.txt', uri: req.uri.split('#')[0] });
   const sidebarNav = { isConnected: true, insertBefore(node) { node.isConnected = true; } };
   p.document.querySelector = sel => (sel === '[data-testid="sidebar-navigation-items"]' ? sidebarNav : null);
   p.context.um = () => payload => { toasts.push(payload); };
@@ -19804,7 +19804,7 @@ test('fileRevealClickModifier intercepts matching modifier+click on chat file li
       if (req.method === 'file.revealUri') {
         p.context.__agyPowertoolsReceive?.(req.id, revealUriReply(req));
       } else if (req.method === 'file.reveal') {
-        p.context.__agyPowertoolsReceive?.(req.id, { ok: true, path: '/Users/dev/demo.txt' });
+        p.context.__agyPowertoolsReceive?.(req.id, { ok: true, path: '/fixtures/dev/demo.txt' });
       } else if (req.method === 'settings.set') {
         p.context.__agyPowertoolsReceive?.(req.id, { ...env.options(), ...(req.settings || {}) });
       } else {
@@ -19846,7 +19846,7 @@ test('fileRevealClickModifier intercepts matching modifier+click on chat file li
     return { prevented, stopped, immediateStopped };
   };
 
-  const chatLink = makeLinkNode('file:///Users/dev/demo.txt#L12', { dataUri: 'https://example.com/metadata' });
+  const chatLink = makeLinkNode('file:///fixtures/dev/demo.txt#L12', { dataUri: 'https://example.com/metadata' });
 
   // 1. Default 'off' never intercepts Option+Click
   const offRes = dispatchClick(chatLink, { altKey: true });
@@ -19861,7 +19861,7 @@ test('fileRevealClickModifier intercepts matching modifier+click on chat file li
   assert.equal(altRes.prevented, true);
   assert.equal(altRes.stopped, true);
   assert.equal(altRes.immediateStopped, true);
-  assert.deepEqual(nativeReveals, ['file:///Users/dev/demo.txt']);
+  assert.deepEqual(nativeReveals, ['file:///fixtures/dev/demo.txt']);
 
   // 3. Plain click, extra modifiers, secondary button, web links, editable, and overlays are ignored
   assert.equal(dispatchClick(chatLink).prevented, false);
@@ -19876,18 +19876,18 @@ test('fileRevealClickModifier intercepts matching modifier+click on chat file li
   assert.equal(dispatchClick(chatLink, { altKey: true }).prevented, false);
   p.document.title = 'Antigravity';
   assert.equal(dispatchClick(makeLinkNode('https://example.com'), { altKey: true }).prevented, false);
-  assert.equal(dispatchClick(makeLinkNode('file:///Users/dev/edit.txt', { editable: true }), { altKey: true }).prevented, false);
-  assert.equal(dispatchClick(makeLinkNode('file:///Users/dev/menu.txt', { overlay: true }), { altKey: true }).prevented, false);
+  assert.equal(dispatchClick(makeLinkNode('file:///fixtures/dev/edit.txt', { editable: true }), { altKey: true }).prevented, false);
+  assert.equal(dispatchClick(makeLinkNode('file:///fixtures/dev/menu.txt', { overlay: true }), { altKey: true }).prevented, false);
   await flush();
-  assert.deepEqual(nativeReveals, ['file:///Users/dev/demo.txt']);
+  assert.deepEqual(nativeReveals, ['file:///fixtures/dev/demo.txt']);
 
   // 4. Files tree entry also reveals on matching modifier+click
-  treeEntryReturn = { uri: 'file:///Users/dev/tree.ts', isDirectory: false };
+  treeEntryReturn = { uri: 'file:///fixtures/dev/tree.ts', isDirectory: false };
   const treeNode = { isTreeNode: true, getAttribute: () => null, closest: () => null };
   const treeRes = dispatchClick(treeNode, { altKey: true });
   await flush();
   assert.equal(treeRes.prevented, true);
-  assert.deepEqual(nativeReveals, ['file:///Users/dev/demo.txt', 'file:///Users/dev/tree.ts']);
+  assert.deepEqual(nativeReveals, ['file:///fixtures/dev/demo.txt', 'file:///fixtures/dev/tree.ts']);
 
   // 5. 'shift', 'alt+shift', and 'mod+shift' match exact modifiers per platform
   await env.change({ fileRevealClickModifier: 'shift' });
@@ -20566,7 +20566,7 @@ test('Issue #654: keepOverviewOpen skips auto-opening Overview in overlay/dropdo
 test('ExternalSubagentsSection in SSH windows gates remote deployment behind consent and routes settings to remote host', async () => {
   const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
-  let opts = { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'read-only', externalWorkerTarget: 'codex::gpt-6.3-astra', externalAllowModelOverride: false };
+  let opts = { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'full-access', externalWorkerTarget: 'codex::gpt-6.3-astra', externalAllowModelOverride: true };
   let isRemote = true;
   let remoteInstalled = false;
   let remoteSettingsState = { enabled: true, externalSubagents: false, externalWorkerTarget: '', externalPermission: 'read-only', externalAllowModelOverride: false };
@@ -20689,6 +20689,8 @@ test('ExternalSubagentsSection in SSH windows gates remote deployment behind con
       return { ok: true, settings: remoteSettingsState };
     },
     installRemoteExternalSubagents: async seed => {
+      assert.equal(Object.hasOwn(seed, 'externalPermission'), false);
+      assert.equal(Object.hasOwn(seed, 'externalAllowModelOverride'), false);
       installCalls += 1;
       remoteInstalled = true;
       remoteSettingsState = { ...remoteSettingsState, ...seed, externalSubagents: true };

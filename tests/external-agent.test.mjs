@@ -378,7 +378,7 @@ test('workspace sandbox enforces containment, glob_files, bounded read_file, acc
     assert.equal(gitBlocked.ok, false);
     assert.equal(gitBlocked.code, 'blocked-path');
 
-    // workspace-exec scrubs sensitive env vars, runs shell commands safely without shell:true, and blocks destructive commands
+    // workspace-exec scrubs sensitive env vars, runs shell commands safely without a command shell, and blocks destructive commands
     const prevOpenAi = process.env.OPENAI_API_KEY;
     const prevAws = process.env.AWS_SECRET_ACCESS_KEY;
     process.env.OPENAI_API_KEY = 'sk-should-not-leak';
@@ -5963,7 +5963,17 @@ test('Issue #496: dead host external workers reconcile to disk, unblock abort/cl
     // 4. Reused process.pid (without live in-process controller) reconciles cleanly and unblocks deleteSession / continueWorker
     const reusedPidId = 'codex_reused_self_pid';
     writeZombie(reusedPidId, { pid: process.pid });
-    const continued = await service.continueWorker({ sessionId: reusedPidId, prompt: 'Continue after crash', cwd: ws });
+    let started;
+    const continued = await service.continueWorker({
+      sessionId: reusedPidId, prompt: 'Continue after crash', cwd: ws,
+      onRunStarted(identity) {
+        const stale = service.markSessionError({ sessionId: reusedPidId, runId: 'run_previous' });
+        started = { identity, stale, active: service.getWorkerStatus({ sessionId: reusedPidId }).active };
+      }
+    });
+    assert.deepEqual(started.identity, { sessionId: reusedPidId, runId: continued.runId });
+    assert.equal(started.stale.code, 'run-mismatch');
+    assert.ok(started.active.some(record => record.runId === continued.runId));
     assert.equal(continued.ok, true, continued.error);
     assert.equal(continued.status, 'completed');
     assert.equal(service.getSessionDetail({ sessionId: reusedPidId }).session.runId, continued.runId);

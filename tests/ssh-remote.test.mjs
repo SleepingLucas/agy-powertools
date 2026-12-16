@@ -133,7 +133,7 @@ test('resolveSshWindowConfig and resolveRemotePosixPath resolve metadata and POS
     assert.equal(resolveRemotePosixPath('file:///data/project-C#/src/app.cs#L10-L20'), '/data/project-C#/src/app.cs');
     assert.equal(resolveRemotePosixPath('file:///data/project-C#%2Fsrc%2Fapp.cs%23L10-L20'), '/data/project-C#/src/app.cs');
     assert.equal(resolveRemotePosixPath('file:///data/project-C#/README.md#overview'), '/data/project-C#/README.md');
-    assert.equal(resolveRemotePosixPath('file://localhost/home/user/test.txt?foo=bar'), '/home/user/test.txt');
+    assert.equal(resolveRemotePosixPath('file://localhost/fixtures/user/test.txt?foo=bar'), '/fixtures/user/test.txt');
     // PR #98 parity: trailing :line[:col] / range / %3A-encoded suffixes, skipping :0, handling # dirs, and preserving #L10 precedence
     assert.equal(resolveRemotePosixPath('file:///data/projects/get_search_suggest.go:371'), '/data/projects/get_search_suggest.go');
     assert.equal(resolveRemotePosixPath('file:///data/projects/get_search_suggest.go:371:12'), '/data/projects/get_search_suggest.go');
@@ -1562,12 +1562,28 @@ test('SSH remote worker serves external.workers status, detail, send, abort, del
   writeFileSync(join(fakePluginDir, 'lib', 'external-agent.mjs'), `
     import { writeFileSync } from 'node:fs';
     export function createExternalAgentService({ dataDir }) {
+      let active = [];
       return {
+        getWorkerStatus() { return { active }; },
+        markSessionError(result) { writeFileSync(dataDir + '/' + result.runId, JSON.stringify(result)); },
         async continueWorker(args) {
           if (args.prompt === 'trigger-fast-error') {
             return { ok: false, code: 'disabled', error: 'Remote subagents disabled' };
           }
+          if (args.prompt.startsWith('late_')) {
+            const record = { sessionId: args.sessionId, runId: args.prompt, pid: process.pid, status: 'running' };
+            active = [record];
+            args.onRunStarted(record);
+            await new Promise(r => setTimeout(r, 220));
+            if (args.prompt === 'late_rejection') throw new Error('Rejected');
+            return { ok: false, error: 'Failed' };
+          }
+          active = [{ sessionId: args.sessionId, pid: process.ppid, runId: 'run_other', status: 'running' }];
+          if (args.prompt === 'winner') args.onRunStarted({ sessionId: args.sessionId, runId: 'run_winner' });
           await new Promise(r => setTimeout(r, 220));
+          if (args.prompt === 'winner') return { ok: true };
+          if (args.prompt === 'loser') return { ok: false, code: 'session-busy', error: 'Busy' };
+          if (args.prompt === 'reject') throw new Error('Delayed rejection');
           writeFileSync(${JSON.stringify(sendLogPath)}, JSON.stringify({
             dataDir,
             ...args,
@@ -1757,6 +1773,25 @@ test('SSH remote worker serves external.workers status, detail, send, abort, del
     });
     assert.equal(fastErr.ok, false);
     assert.equal(fastErr.code, 'disabled');
+
+    const [winner, loser, rejected] = await Promise.all(['winner', 'loser', 'reject'].map(prompt =>
+      bridge.externalWorkersSend('toolbox', { sessionId: 'codex_done0001', prompt })));
+    assert.equal(winner.runId, 'run_winner');
+    assert.equal(winner.started, true);
+    assert.equal(loser.ok, false);
+    assert.equal(loser.code, 'session-busy');
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error, 'Delayed rejection');
+
+    for (const [runId, error] of [['late_failure', 'Failed'], ['late_rejection', 'Rejected']]) {
+      const sessionId = 'codex_done0001';
+      const started = await bridge.externalWorkersSend('toolbox', { sessionId, prompt: runId });
+      assert.equal(started.runId, runId);
+      const marker = join(dataDir, runId);
+      const deadline = Date.now() + 3000;
+      while (!existsSync(marker) && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
+      assert.deepEqual(JSON.parse(readFileSync(marker)), { sessionId, runId, error });
+    }
 
     const sendRes = await bridge.externalWorkersSend('toolbox', {
       sessionId: 'codex_done0001',
@@ -2040,6 +2075,38 @@ test('startNativeIntegration routes SSH external.workers RPCs including send to 
   }
 });
 
+test('SSH deployment refuses conflicting entries before writing any remote files', async t => {
+  const { buildRemoteExternalBundle, applyRemoteExternalBundle, remoteExternalPaths, shellQuotePosix } = await import('../lib/ssh-external-setup.mjs');
+  const { bundleBase64 } = buildRemoteExternalBundle(join(import.meta.dirname, '..'));
+  const home = mkdtempSync(join(tmpdir(), 'agy-conflict-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const paths = remoteExternalPaths({ home });
+  mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
+  const managed = { type: 'command', command: 'node ' + shellQuotePosix(join(paths.standaloneRuntimeDir, 'scripts', 'external-worker-hook.mjs')) };
+  const custom = { type: 'command', command: 'custom' };
+  for (const [mcpServers, rules, code] of [
+    [null, null, 'mcp-config-invalid'],
+    [[], null, 'mcp-config-invalid'],
+    ['broken', null, 'mcp-config-invalid'],
+    [{ 'agy-powertools_external': { command: 'custom' } }, null, 'mcp-entry-conflict'],
+    [{}, [{ hooks: [custom] }], 'hook-entry-conflict'],
+    [{}, [{ hooks: [managed, custom] }], 'hook-entry-conflict'],
+    [{}, [{ hooks: [managed] }, { hooks: [custom] }], 'hook-entry-conflict']
+  ]) {
+    const mcp = JSON.stringify({ mcpServers });
+    const hooks = JSON.stringify(rules ? { 'agy-powertools/external-wakeup': { PreToolUse: rules } } : {});
+    writeFileSync(paths.mcpConfigPath, mcp);
+    writeFileSync(paths.hooksConfigPath, hooks);
+    const res = applyRemoteExternalBundle({ home, bundleBase64 });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, code);
+    assert.match(res.error, /conflict/i);
+    assert.equal(readFileSync(paths.mcpConfigPath, 'utf8'), mcp);
+    assert.equal(readFileSync(paths.hooksConfigPath, 'utf8'), hooks);
+    for (const path of [paths.standaloneRuntimeDir, paths.skillDir, paths.wakeupPluginDir, paths.dataDir]) assert.equal(existsSync(path), false);
+  }
+});
+
 test('SSH remote external setup bundles, merges non-destructively, updates remote settings, and uninstalls cleanly', async () => {
   const {
     buildRemoteExternalBundle,
@@ -2077,7 +2144,7 @@ test('SSH remote external setup bundles, merges non-destructively, updates remot
       dataDir: remoteDataDir,
       bundleBase64: built.bundleBase64,
       nodePath: '/opt/node/bin/node',
-      initialSettings: { externalPermission: 'full-access', externalWorkerTarget: 'codex::gpt-6.3-astra' }
+      initialSettings: { externalPermission: 'full-access', externalAllowModelOverride: true, externalWorkerTarget: 'codex::gpt-6.3-astra' }
     });
     assert.equal(installed.ok, true);
     assert.equal(installed.reconnectRequired, true);
@@ -2089,7 +2156,8 @@ test('SSH remote external setup bundles, merges non-destructively, updates remot
     assert.equal(installed.setup.wakeupSidecarConfigured, true);
     assert.equal(installed.setup.wakeupSidecarMissing, false);
     assert.equal(installed.setup.runtimeVersion, built.version);
-    assert.equal(installed.setup.settings.externalPermission, 'full-access');
+    assert.equal(installed.setup.settings.externalPermission, 'read-only');
+    assert.equal(installed.setup.settings.externalAllowModelOverride, false);
     assert.equal(installed.setup.settings.externalNativeWakeup, true);
     assert.equal(installed.setup.dataDirConfigured, true);
     assert.equal(installed.setup.paths.dataDir, remoteDataDir);
@@ -2124,6 +2192,17 @@ test('SSH remote external setup bundles, merges non-destructively, updates remot
     assert.equal(updated.settings.externalAllowModelOverride, true);
     assert.equal(updated.settings.externalCodexEffort, 'high');
     assert.equal(updated.settings.externalNativeWakeup, false);
+
+    mergedMcp.mcpServers['agy-powertools_external'].env.CUSTOM = 'keep';
+    mergedHooks['agy-powertools/external-wakeup'].description = 'keep';
+    writeFileSync(join(configDir, 'mcp_config.json'), JSON.stringify(mergedMcp));
+    writeFileSync(join(configDir, 'hooks.json'), JSON.stringify(mergedHooks));
+    const redeploy = applyRemoteExternalBundle({ home: remoteHome, dataDir: remoteDataDir, bundleBase64: built.bundleBase64 });
+    assert.equal(redeploy.ok, true);
+    assert.equal(redeploy.setup.settings.externalPermission, 'workspace-write');
+    assert.equal(redeploy.setup.settings.externalAllowModelOverride, true);
+    assert.equal(JSON.parse(readFileSync(join(configDir, 'mcp_config.json'))).mcpServers['agy-powertools_external'].env.CUSTOM, 'keep');
+    assert.equal(JSON.parse(readFileSync(join(configDir, 'hooks.json')))['agy-powertools/external-wakeup'].description, 'keep');
 
     const badPerm = updateRemoteExternalSettings({
       home: remoteHome,
@@ -2428,7 +2507,7 @@ test('SSH remote external setup hardens bundle decoding, ownership boundaries, P
     HTTP_PROXY: 'file:///etc/passwd',
     no_proxy: 'localhost,127.0.0.1',
     SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-    CODEX_HOME: '/home/dev/.codex',
+    CODEX_HOME: '/fixtures/dev/.codex',
     OPENAI_API_KEY: 'sk-secret',
     GITHUB_TOKEN: 'ghp_secret'
   });
@@ -2438,7 +2517,7 @@ test('SSH remote external setup hardens bundle decoding, ownership boundaries, P
     https_proxy: 'socks5://127.0.0.1:1080',
     no_proxy: 'localhost,127.0.0.1',
     SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-    CODEX_HOME: '/home/dev/.codex'
+    CODEX_HOME: '/fixtures/dev/.codex'
   });
   const envRoundTripDir = mkdtempSync(join(tmpdir(), 'agy-runtime-env-'));
   try {
@@ -2610,6 +2689,9 @@ test('SSH remote external setup hardens bundle decoding, ownership boundaries, P
     assert.ok(preservedMcp.mcpServers['agy-powertools_external']);
     const preservedHooks = JSON.parse(readFileSync(paths.hooksConfigPath, 'utf8'));
     assert.ok(preservedHooks['agy-powertools/external-wakeup']);
+
+    unlinkSync(paths.mcpConfigPath);
+    unlinkSync(paths.hooksConfigPath);
 
     // 6. Non-node Electron executable sets ELECTRON_RUN_AS_NODE=1 in both hook command and mcp_config env
     const electronPath = '/Applications/Antigravity.app/Contents/MacOS/Antigravity';
